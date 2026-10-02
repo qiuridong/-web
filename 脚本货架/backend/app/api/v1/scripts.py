@@ -20,6 +20,7 @@ from app.schemas.script import (
     list_item_from_row,
 )
 from app.services import script_store
+from app.services.svg import sanitize_svg
 
 router = APIRouter(prefix="/scripts", tags=["scripts"])
 
@@ -62,12 +63,14 @@ def download_bundle(slug: str, db: Session = Depends(get_db)) -> Response:
 @router.get("/{slug}/icon")
 def get_icon(slug: str, db: Session = Depends(get_db)) -> Response:
     row = script_store.get_script(db, slug)
-    if not row.icon_svg:
+    icon = sanitize_svg(row.icon_svg)
+    if not icon:
         raise ScriptNotFound("该脚本无图标", details={"slug": slug})
     return Response(
-        content=row.icon_svg,
+        content=icon,
         media_type="image/svg+xml",
-        headers={"Cache-Control": "public, max-age=300"},
+        headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff",
+                 "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'"},
     )
 
 

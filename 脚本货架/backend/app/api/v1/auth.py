@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.core.exceptions import AuthError
 from app.db.models.user import User
 from app.deps import get_db, require_user
 from app.schemas.auth import (
@@ -77,13 +78,17 @@ def login(
     response: Response,
     db: Session = Depends(get_db),
 ) -> UserResponse:
-    user, token = auth_service.authenticate(
-        db,
-        username=payload.username,
-        password=payload.password,
-        ip=_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-    )
+    try:
+        user, token = auth_service.authenticate(
+            db,
+            username=payload.username,
+            password=payload.password,
+            ip=_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
+    except AuthError:
+        db.commit()  # Failed authentication still changes persistent security state.
+        raise
     db.commit()
     _set_session_cookie(response, token)
     return _user_resp(user)
@@ -106,11 +111,13 @@ def me(user: User = Depends(require_user)) -> UserResponse:
 @router.post("/change-password", response_model=MessageResponse)
 def change_password(
     payload: ChangePasswordRequest,
+    request: Request,
     user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ) -> MessageResponse:
     auth_service.change_password(
-        db, user=user, old_password=payload.old_password, new_password=payload.new_password
+        db, user=user, old_password=payload.old_password, new_password=payload.new_password,
+        current_token=request.cookies.get(get_settings().session_cookie_name),
     )
     db.commit()
     return MessageResponse(message="密码已修改")

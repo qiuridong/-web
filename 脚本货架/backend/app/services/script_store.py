@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import shutil
+import os
 import tempfile
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from app.core.exceptions import (
 from app.db.models.script import HubScript
 from app.services import bundle as bundle_svc
 from app.services.manifest import parse_manifest, parse_manifest_text, summarize_fields
+from app.services.svg import sanitize_svg
 
 
 def _scripts_root() -> Path:
@@ -36,11 +38,13 @@ def _scripts_root() -> Path:
 def _extract_icon(target: Path, manifest) -> str | None:
     """读取 manifest.icon 指向的 svg 文件内容（内联存储，前端直接渲染）。"""
     icon_rel = getattr(manifest, "icon", "icon.svg") or "icon.svg"
-    icon_path = target / icon_rel
+    icon_path = (target / icon_rel).resolve()
+    if not icon_path.is_relative_to(target.resolve()) or not bundle_svc.is_publishable_path(Path(icon_rel)):
+        return None
     if icon_path.is_file() and icon_path.suffix.lower() == ".svg":
         try:
             text = icon_path.read_text(encoding="utf-8")
-            return text[:50000]  # 防异常超大 svg
+            return sanitize_svg(text)
         except OSError:
             return None
     return None
@@ -197,6 +201,8 @@ def _safe_path(slug: str, relpath: str) -> Path:
         raise PermissionError(
             "路径逃出脚本目录", details={"slug": slug, "path": relpath}
         ) from exc
+    if not bundle_svc.is_publishable_path(Path(relpath)) or not bundle_svc.is_publishable_path(p.relative_to(target)):
+        raise PermissionError("该文件不可公开或在线编辑")
     return p
 
 
@@ -210,7 +216,7 @@ def list_files(slug: str) -> list[dict]:
         if not p.is_file():
             continue
         rel = p.relative_to(target)
-        if any(part in bundle_svc.BUNDLE_EXCLUDE_DIRS for part in rel.parts):
+        if p.is_symlink() or not p.resolve().is_relative_to(target.resolve()) or not bundle_svc.is_publishable_path(rel):
             continue
         size = p.stat().st_size
         editable = p.suffix.lower() not in bundle_svc.BINARY_SUFFIXES and size <= bundle_svc.MAX_FILE_BYTES
@@ -239,7 +245,31 @@ def write_file(db: Session, slug: str, relpath: str, content: str) -> HubScript:
         raise PayloadTooLarge("内容过大", details={"path": relpath, "limit": bundle_svc.MAX_FILE_BYTES})
     # 改 manifest.yaml 先预校验，非法则不落盘（避免损坏元数据）
     if Path(relpath).name == "manifest.yaml":
-        parse_manifest_text(content, source=relpath)
+        manifest = parse_manifest_text(content, source=relpath)
+        if relpath == "manifest.yaml" and manifest.slug != slug:
+            raise ValidationError("不允许通过编辑修改脚本 slug")
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
-    return refresh_metadata(db, slug)
+    previous = p.read_bytes() if p.exists() else None
+
+    def replace_bytes(data: bytes) -> None:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=p.parent, prefix=".edit-", delete=False) as f:
+                temporary = Path(f.name)
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, p)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    replace_bytes(encoded)
+    try:
+        return refresh_metadata(db, slug)
+    except Exception:
+        if previous is None:
+            p.unlink(missing_ok=True)
+        else:
+            replace_bytes(previous)
+        raise

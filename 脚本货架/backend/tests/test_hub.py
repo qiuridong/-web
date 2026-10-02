@@ -17,7 +17,7 @@ def test_seed_list(client):
     r = client.get("/api/scripts")
     assert r.status_code == 200
     slugs = sorted(s["slug"] for s in r.json())
-    assert slugs == ["coklw", "jmcomic", "ptfans"]
+    assert slugs == ["coklw", "cyanbug", "dmgongheguo", "jmcomic", "ptfans"]
 
 
 def test_detail(client):

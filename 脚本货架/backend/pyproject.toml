@@ -9,9 +9,11 @@ authors = [{ name = "yunkelai", email = "yunkelai12251@gmail.com" }]
 
 dependencies = [
     # ===== Web 框架 =====
-    "fastapi>=0.115,<1.0",
+    "fastapi>=0.141.1,<1.0",
+    "starlette>=1.6.0,<2.0",
+    "anyio>=4.15.1,<5.0",
     "uvicorn[standard]>=0.30,<1.0",
-    "python-multipart>=0.0.9,<1.0",      # 文件上传(zip)
+    "python-multipart>=0.0.32,<1.0",     # 文件上传(zip); patched form parser
 
     # ===== 数据 =====
     "sqlalchemy>=2.0.30,<3.0",
@@ -34,7 +36,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0,<9.0",
+    "pytest>=9.0.3,<10.0",
     "ruff>=0.5,<1.0",
 ]
 

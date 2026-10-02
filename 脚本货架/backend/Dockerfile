@@ -8,16 +8,15 @@ ENV PIP_NO_CACHE_DIR=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
-RUN pip install --no-cache-dir uv
+RUN pip install --no-cache-dir uv==0.12.17
 WORKDIR /build
 
 COPY pyproject.toml ./
-COPY uv.lock* ./
+COPY uv.lock ./
 COPY README.md ./
 
-RUN if [ ! -f uv.lock ]; then uv lock; fi && \
-    uv export --no-dev --no-header --format requirements-txt > /tmp/requirements.txt && \
-    uv pip install --system --no-cache --target /deps -r /tmp/requirements.txt
+RUN uv export --frozen --no-dev --no-emit-project --no-header --format requirements-txt > /tmp/requirements.txt && \
+    uv pip install --system --no-cache --require-hashes --target /deps -r /tmp/requirements.txt
 
 # ===== runtime =====
 FROM python:3.12-slim AS runtime

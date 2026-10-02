@@ -13,6 +13,7 @@ from app.api.router import api_router
 from app.config import get_settings
 from app.core.exceptions import AppException
 from app.db.session import dispose_engine, engine
+from app.middleware.body_limit import BodyLimitMiddleware
 
 settings = get_settings()
 
@@ -88,6 +89,7 @@ def create_app() -> FastAPI:
         allow_methods=["GET", "HEAD", "OPTIONS"],
         allow_headers=["*"],
     )
+    app.add_middleware(BodyLimitMiddleware)
 
     @app.exception_handler(AppException)
     async def _handle_app_exception(_request: Request, exc: AppException) -> JSONResponse:

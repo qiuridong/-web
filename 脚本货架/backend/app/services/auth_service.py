@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from loguru import logger
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, false, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import (
@@ -46,6 +46,7 @@ def create_admin(
     if not username or not password:
         raise ValidationError("用户名和密码不能为空")
 
+    db.execute(update(User).where(false()).values(id=User.id))
     count = db.execute(select(func.count()).select_from(User)).scalar_one()
     if count > 0:
         raise ConflictError(
@@ -86,15 +87,25 @@ def authenticate(
         verify_password(password, "$2b$12$00000000000000000000000000000000000000000000000000000000")
         raise InvalidCredentials("用户名或密码错误")
 
-    if user.locked_until is not None and user.locked_until > now:
-        remaining = (user.locked_until - now).total_seconds()
+    locked_until = user.locked_until
+    if locked_until is not None and locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=timezone.utc)
+    if locked_until is not None and locked_until > now:
+        remaining = (locked_until - now).total_seconds()
         raise AccountLocked(
             "账户已被锁定，请稍后再试",
-            details={"locked_until": user.locked_until.isoformat(), "retry_after_sec": int(remaining)},
+            details={"locked_until": locked_until.isoformat(), "retry_after_sec": int(remaining)},
         )
 
+    if locked_until is not None:
+        user.failed_login_count = 0
+        user.locked_until = None
     if not verify_password(password, user.password_hash):
-        user.failed_login_count = (user.failed_login_count or 0) + 1
+        db.flush()
+        db.execute(update(User).where(User.id == user.id).values(
+            failed_login_count=User.failed_login_count + 1,
+        ))
+        db.refresh(user)
         if user.failed_login_count >= LOCKOUT_THRESHOLD:
             user.locked_until = now + timedelta(minutes=LOCKOUT_MINUTES)
             db.flush()
@@ -167,8 +178,9 @@ def revoke_session(db: Session, token: str | None) -> None:
     db.flush()
 
 
-def change_password(db: Session, *, user: User, old_password: str, new_password: str) -> None:
-    """校验旧密码 → 设新密码（保留当前 session，不强制重登）。"""
+def change_password(db: Session, *, user: User, old_password: str, new_password: str,
+                    current_token: str | None = None) -> None:
+    """改密后撤销其它会话；调用方未指定当前 token 时撤销全部。"""
     if not verify_password(old_password, user.password_hash):
         raise InvalidCredentials("旧密码不正确")
     if old_password == new_password:
@@ -176,6 +188,10 @@ def change_password(db: Session, *, user: User, old_password: str, new_password:
     user.password_hash = hash_password(new_password)
     user.failed_login_count = 0
     user.locked_until = None
+    stmt = delete(UserSession).where(UserSession.user_id == user.id)
+    if current_token:
+        stmt = stmt.where(UserSession.token != current_token)
+    db.execute(stmt)
     db.flush()
     logger.info("用户改密 user_id={}", user.id)
 

@@ -60,6 +60,20 @@ BINARY_SUFFIXES: frozenset[str] = frozenset({
 })
 
 
+def is_publishable_path(path: Path) -> bool:
+    """One policy for uploads, public reads, listings and downloadable bundles."""
+    parts = path.as_posix().lower().split("/")
+    if any(part in {"", ".", ".."} or part in BUNDLE_EXCLUDE_DIRS for part in parts):
+        return False
+    if any(part.startswith(".") and part not in {".gitignore", ".env.example"} for part in parts):
+        return False
+    if path.suffix.lower() in BUNDLE_EXCLUDE_SUFFIXES | {
+        ".key", ".pem", ".ppk", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3",
+    }:
+        return False
+    return parts[-1] not in {"cookies.json", "credentials.json", "encryption.key", "id_rsa", "id_ed25519"}
+
+
 # ============================================================
 # slug 校验（管家口径：字母开头，长 1-41）
 # ============================================================
@@ -108,6 +122,8 @@ def validate_zip_safety(zip_path: Path) -> list[ZipInfo]:
             raise PermissionError(f"zip 含绝对路径条目: {name!r}", details={"entry": name})
         if any(p == ".." for p in normalized.split("/")):
             raise PermissionError(f"zip 含 .. 路径段: {name!r}", details={"entry": name})
+        if not is_publishable_path(Path(normalized)):
+            raise PermissionError("zip 包含不可公开的凭据或运行时文件", details={"entry": name})
         mode = (info.external_attr >> 16) & 0xFFFF
         if mode and (mode & 0o170000) == 0o120000:
             raise PermissionError(f"zip 含软链条目: {name!r}", details={"entry": name})
@@ -226,12 +242,7 @@ def compute_script_bundle(scripts_root: Path, slug: str) -> tuple[bytes, str, in
                 rel = path.relative_to(target)
             except ValueError:
                 continue
-            if any(p in BUNDLE_EXCLUDE_DIRS for p in rel.parts):
-                continue
-            if path.suffix.lower() in BUNDLE_EXCLUDE_SUFFIXES:
-                continue
-            base = rel.name
-            if base.startswith(".") and base not in {".gitignore", ".env.example"}:
+            if path.is_symlink() or not path.resolve().is_relative_to(target.resolve()) or not is_publishable_path(rel):
                 continue
             raw_total += path.stat().st_size
             if raw_total > MAX_ZIP_TOTAL_BYTES:
@@ -264,11 +275,7 @@ def count_bundle_files(target: Path) -> int:
         if not path.is_file():
             continue
         rel = path.relative_to(target)
-        if any(p in BUNDLE_EXCLUDE_DIRS for p in rel.parts):
-            continue
-        if path.suffix.lower() in BUNDLE_EXCLUDE_SUFFIXES:
-            continue
-        if rel.name.startswith(".") and rel.name not in {".gitignore", ".env.example"}:
+        if path.is_symlink() or not path.resolve().is_relative_to(target.resolve()) or not is_publishable_path(rel):
             continue
         n += 1
     return n

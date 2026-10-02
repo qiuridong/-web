@@ -95,12 +95,13 @@ def list_item_from_row(row: HubScript) -> ScriptListItem:
 
 
 def detail_from_row(row: HubScript) -> ScriptDetail:
+    from app.services.svg import sanitize_svg
     base = list_item_from_row(row).model_dump()
     return ScriptDetail(
         **base,
         manifest_yaml=row.manifest_yaml,
         fields_summary=[FieldSummary(**f) for f in (row.fields_summary or [])],
         bundle_sha256=row.bundle_sha256,
-        icon_svg=row.icon_svg,
+        icon_svg=sanitize_svg(row.icon_svg),
         created_at=row.created_at,
     )
