@@ -1,5 +1,4 @@
-# main.py 只使用标准库。OCR worker 由 main.py 固定安装到实例 data_dir/.ocr-venv：
-ddddocr==1.6.1
-onnxruntime>=1.20,<2
-opencv-python-headless>=4.10,<5
+# 公测版导航/登录/签到只使用标准库；Pillow 用于失败截图脱敏。
 Pillow>=10,<13
+# 公测版滑块遇到时才复用图像 Python 或安装 .slider-venv；不强制给主面板装 OpenCV。
+# 正式版回退的 ddddocr/onnxruntime/OpenCV 由 main.py 按需安装到独立 .ocr-venv。

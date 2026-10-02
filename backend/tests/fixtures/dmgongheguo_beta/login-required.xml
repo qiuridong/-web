@@ -1,0 +1,28 @@
+<?xml version='1.0' encoding='utf-8'?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,520][600,808]">
+    <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,520][600,808]">
+      <node index="0" text="" resource-id="android:id/content" class="android.widget.FrameLayout" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,520][600,808]">
+        <node index="0" text="" resource-id="" class="android.view.ViewGroup" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,520][600,808]">
+          <node index="0" text="" resource-id="" class="android.view.View" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,520][600,808]">
+            <node index="0" text="" resource-id="" class="android.view.View" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,520][600,808]">
+              <node index="0" text="" resource-id="" class="android.view.View" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,520][600,808]">
+                <node index="0" text="需要登录" resource-id="" class="android.widget.TextView" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[296,544][424,590]" />
+                <node index="1" text="" resource-id="" class="android.view.View" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,567][600,663]" />
+                <node index="2" text="登录一下就能用啦～" resource-id="" class="android.widget.TextView" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[152,647][568,687]" />
+                <node index="3" text="" resource-id="" class="android.view.View" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,672][600,768]" />
+                <node index="4" text="" resource-id="" class="android.view.View" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[120,716][359,808]">
+                  <node index="0" text="取消" resource-id="" class="android.widget.TextView" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[212,744][268,784]" />
+                </node>
+                <node index="5" text="" resource-id="" class="android.view.View" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[312,716][360,808]" />
+                <node index="6" text="" resource-id="" class="android.view.View" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[360,716][600,808]">
+                  <node index="0" text="确认" resource-id="" class="android.widget.TextView" package="com.sdmnfowa.soad.p1" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[452,744][508,784]" />
+                </node>
+              </node>
+            </node>
+          </node>
+        </node>
+      </node>
+    </node>
+  </node>
+</hierarchy>

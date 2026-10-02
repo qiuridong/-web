@@ -261,7 +261,7 @@ def test_unknown_login_mode_can_recover_to_email(monkeypatch):
     monkeypatch.setattr(main.time, "sleep", lambda _: None)
     adb = FakeAdb()
     main._ensure_email_form(adb, FakeWorker())
-    assert adb.taps == [(235, 210), (150, 746), (150, 746)]
+    assert adb.taps == [(235, 210), (150, 746)]
 
 
 def test_navigate_my_retries_lost_tap_and_closes_delayed_announcement(
@@ -645,6 +645,7 @@ def test_daily_checkin_overrides_historical_tick_and_requires_postcondition(
                     {"surface": "task_signed", "confidence": 0.99},
                     {"surface": "task_success_dialog", "confidence": 0.99},
                     {"surface": "task_signed", "confidence": 0.99},
+                    {"surface": "task_signed", "confidence": 0.99},
                 ]
             )
 
@@ -658,6 +659,9 @@ def test_daily_checkin_overrides_historical_tick_and_requires_postcondition(
         ]
     )
     monkeypatch.setattr(main.time, "sleep", lambda _: None)
+    monkeypatch.setattr(main, "_read_task_accessibility", lambda _adb: {
+        "surface": "task_signed", "proof": "accessibility_coin_balance", "selected_tab": "task",
+    })
     monkeypatch.setattr(
         main,
         "_wait_task_semantic_surface",
@@ -676,7 +680,7 @@ def test_manifest_and_asset_contract_pass_backend_validation():
 
     manifest = parse_manifest(MANIFEST_PATH)
     assert manifest.slug == "dmgongheguo"
-    assert str(manifest.version) == "1.2.9"
+    assert str(manifest.version) == "1.3.1"
     assert manifest.default_timeout_sec == 1200
     keys = [field.key for field in manifest.fields]
     assert keys[:2] == ["account", "password"]
@@ -687,6 +691,9 @@ def test_manifest_and_asset_contract_pass_backend_validation():
     assert "app_ready_timeout_sec" in keys
     fields = {field.key: field for field in manifest.fields}
     assert fields["captcha_max_images"].default == 30
+    assert fields["auto_solve_slider"].default is True
+    assert fields["auto_install_slider"].default is True
+    assert "slider_python" in fields
     assert (ASSETS_DIR / "ui" / "my-logged-out-header.png").is_file()
     assert (ASSETS_DIR / "ui" / "task-signed-first-day.png").is_file()
     assert len(list((ASSETS_DIR / "operators" / "multiply").glob("*.png"))) >= 8
@@ -1084,7 +1091,7 @@ def test_logged_in_unbound_avd_fails_and_still_stops(monkeypatch, tmp_path):
         data_dir: str = str(tmp_path)
         logger: logging.Logger = field(default_factory=lambda: logging.getLogger("test"))
 
-    result = main.run({"account": "first@example.com"}, Context())
+    result = main._run_legacy({"account": "first@example.com"}, Context())
     assert result.success is False
     assert "没有账户绑定标记" in result.message
     assert result.data["emulator"]["stopped"] is True
@@ -1184,6 +1191,7 @@ def test_changed_panel_account_is_rebound_once_then_checkin_runs(
         return {**expected, "profile_signature": signature}
 
     monkeypatch.setattr(main, "_write_account_binding", fake_write)
+    monkeypatch.setattr(main, "_navigate_task", lambda *_args: ("task_signed", {}, b"task"))
     monkeypatch.setattr(
         main,
         "_perform_daily_checkin",
@@ -1202,7 +1210,7 @@ def test_changed_panel_account_is_rebound_once_then_checkin_runs(
             default_factory=lambda: logging.getLogger("test")
         )
 
-    result = main.run(
+    result = main._run_legacy(
         {
             "account": "second@example.com",
             "password": "new-password",
@@ -1269,7 +1277,7 @@ def test_changed_account_stays_fail_closed_when_auto_rebind_is_disabled(
             default_factory=lambda: logging.getLogger("test")
         )
 
-    result = main.run(
+    result = main._run_legacy(
         {
             "account": "second@example.com",
             "password": "new-password",

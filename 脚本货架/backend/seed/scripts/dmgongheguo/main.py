@@ -1,6 +1,7 @@
 """动漫共和国每日签到：ADB + 登录保活 + 本地验证码识别。
 
-1.2.9 修复冷启动公告关闭后停在未识别底栏页，并从语义底栏继续导航。
+1.3.1 默认使用独立公测版 1.0.8 的原生语义及本地滑块求解；原包逻辑仅作显式回退。
+保留失败及 App 恢复前的有界脱敏证据，按时间、数量和容量自动回收。
 验证码识别器只提交高置信乘法题，加/减/除法和不完整 token 链全部刷新。
 """
 
@@ -31,6 +32,7 @@ from helpers.emulator_lifecycle import (
     EmulatorLifecycleError,
     ExclusiveFileLock,
 )
+from helpers.failure_evidence import FailureEvidence
 
 PACKAGE = "com.shizi.tool.p3"
 LOCKED_SERIAL = "emulator-6554"
@@ -38,7 +40,9 @@ LOCKED_WIDTH = 720
 LOCKED_HEIGHT = 1280
 LOCKED_DENSITY = 320
 LOCKED_API = "34"
-LOCKED_VERSION = "1.0.0.7"
+# 公测版 com.sdmnfowa.soad.p1 是另一套 UI/账号容器，不能套用本适配器。
+SUPPORTED_APP_VERSIONS = frozenset({"1.0.0.7", "1.0.0.8"})
+SCRIPT_VERSION = "1.3.1"
 MAIN_ACTIVITY = "app.video.guoguo.MainActivity"
 SPLASH_ACTIVITY = "app.video.guoguo.SplashActivity"
 
@@ -52,6 +56,11 @@ OCR_MARKER_VERSION = "dmgongheguo-ocr-v1"
 ACCOUNT_BINDING_PATH = "/data/local/tmp/.dmgongheguo-account-binding-v1.json"
 ACCOUNT_BINDING_SCHEMA = 1
 TASK_UI_HIERARCHY_PATH = "/data/local/tmp/.dmgongheguo-task-ui.xml"
+TASK_XML_RETENTION_SEC = 24 * 60 * 60
+TASK_XML_CLEANUP_LIMIT = 100
+TASK_XML_OWNED_PATH = re.compile(
+    re.escape(TASK_UI_HIERARCHY_PATH) + r"(?:\.[1-9][0-9]*\.[0-9a-f]{24}\.xml)?"
+)
 ROOT_NAV_TABS = frozenset({"discover", "channel", "task", "my"})
 
 
@@ -316,6 +325,7 @@ class AdbClient:
         self.adb_path = adb_path
         self.serial = serial
         self.logger = logger
+        self.evidence: FailureEvidence | None = None
 
     def _command(self, *args: str) -> list[str]:
         return [self.adb_path, "-s", self.serial, *args]
@@ -345,25 +355,33 @@ class AdbClient:
             raise AdbError(f"ADB exit={result.returncode}: {detail}")
         return result
 
-    def screenshot(self) -> bytes:
+    def screenshot(self, *, timeout: float = 25, record: bool = True) -> bytes:
         try:
             result = subprocess.run(
                 self._command("exec-out", "screencap", "-p"),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=25,
+                timeout=timeout,
                 check=False,
             )
         except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired) as exc:
             raise AdbError(f"截图失败: {type(exc).__name__}") from exc
         if result.returncode != 0 or not result.stdout.startswith(b"\x89PNG"):
             raise AdbError("截图失败或返回的不是 PNG")
+        if self.evidence is not None and record:
+            self.evidence.frame(result.stdout)
         return result.stdout
 
     def tap(self, x: int, y: int) -> None:
+        if self.evidence is not None:
+            self.evidence.record("tap_dispatch", x=x, y=y)
         self.run("shell", "input", "tap", str(x), str(y))
+        if self.evidence is not None:
+            self.evidence.record("tap_returned", x=x, y=y)
 
     def key(self, keycode: str) -> None:
+        if self.evidence is not None and keycode in {"3", "4"}:
+            self.evidence.record("navigation_key", keycode=keycode)
         self.run("shell", "input", "keyevent", keycode)
 
     def select_all(self) -> None:
@@ -546,6 +564,9 @@ class OcrWorker:
         result = response.get("result")
         if not isinstance(result, dict):
             raise OcrRuntimeError("OCR worker 返回格式错误")
+        collector = getattr(self, "evidence", None)
+        if collector is not None and mode == "ui":
+            collector.observe("visual", result)
         return result
 
     def __enter__(self) -> OcrWorker:
@@ -600,6 +621,11 @@ def _task_surface_from_accessibility(xml_text: str) -> dict[str, Any]:
         return {"surface": "unknown", "proof": "invalid_xml"}
 
     nodes = list(root.iter("node"))
+    # 1.0.0.8 实测：插屏广告会遮住“我的”，Flutter 模板/底栏都不可见。
+    # 只认本包 SDK 的明确关闭容器 + 子文字/关闭图标，不点广告图片/下载按钮。
+    overlay = _interstitial_from_nodes(nodes)
+    if overlay is not None:
+        return overlay
     header_nodes = [node for node in nodes if _node_in_task_header(node)]
     selected_tab = ""
     tab_prefixes = {
@@ -657,47 +683,238 @@ def _task_surface_from_accessibility(xml_text: str) -> dict[str, Any]:
     }
 
 
-def _read_task_accessibility(adb: AdbClient) -> dict[str, Any]:
-    """抓取一次语义树；失败只返回证据，不在导航状态机内直接抛错。"""
+def _interstitial_from_nodes(nodes: list[ET.Element]) -> dict[str, Any] | None:
+    # 只列入 1.0.0.8 隔离 Emulator 采集过的两种 SDK；不泛化任意广告页面。
+    contracts = (
+        ("tobid_interstitial_", "post_group", "skip_ll", "skip_text", "关闭"),
+        ("beizi_interstitial_ad_", "content_rl", "close_container_rl", "close_iv", None),
+    )
+    active = [
+        contract for contract in contracts
+        if any(
+            node.get("package") == PACKAGE
+            and node.get("resource-id") == f"{PACKAGE}:id/{contract[0]}{contract[1]}"
+            for node in nodes
+        )
+    ]
+    if not active:
+        return None
+    if len(active) != 1:
+        return {"surface": "unknown", "proof": "interstitial_close_unavailable", "selected_tab": ""}
+    suffix, _, container_id, child_id, label = active[0]
+    prefix = f"{PACKAGE}:id/{suffix}"
+    candidates = []
+    for node in nodes:
+        if not (
+            node.get("package") == PACKAGE
+            and node.get("resource-id") == prefix + container_id
+            and node.get("clickable") == "true"
+            and node.get("enabled") == "true"
+            and any(
+                child.get("resource-id") == prefix + child_id
+                and child.get("package") == PACKAGE
+                and (label is None or child.get("text") == label)
+                for child in node.iter("node")
+            )
+        ):
+            continue
+        match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+        if match is None:
+            continue
+        left, top, right, bottom = (int(value) for value in match.groups())
+        if not (0 <= left < right <= LOCKED_WIDTH and 0 <= top < bottom <= LOCKED_HEIGHT):
+            continue
+        if not (20 <= right - left <= 160 and 20 <= bottom - top <= 120):
+            continue
+        candidates.append(((left + right) // 2, (top + bottom) // 2))
+    # 广告已确认但关闭按钮不存在/歧义时，也不能使用遮罩后的任务状态。
+    if len(candidates) != 1:
+        return {"surface": "unknown", "proof": "interstitial_close_unavailable", "selected_tab": ""}
+    return {
+        "surface": "interstitial_ad",
+        "proof": "accessibility_interstitial_close",
+        "selected_tab": "",
+    }
 
-    dumped = adb.run(
-        "shell",
-        "uiautomator",
-        "dump",
-        TASK_UI_HIERARCHY_PATH,
-        timeout=25,
-        check=False,
-        sensitive=True,
+
+def _close_verified_interstitial(adb: AdbClient, semantic: dict[str, Any], budget: list[int]) -> bool:
+    if semantic.get("surface") != "interstitial_ad" or semantic.get("proof") != "accessibility_interstitial_close":
+        return False
+    if budget[0] <= 0:
+        raise ScriptError("插屏广告关闭重试超过安全上限")
+    # SDK 的“关闭”区域实测可能拉起二次广告落地层；BACK 可关闭该弹层。
+    # 不触摸广告控件，更不能把下载/广告完成当成签到成功。
+    adb.logger.info("新鲜语义确认可关闭的插屏广告，使用 BACK 返回，不点击广告控件")
+    adb.key("4")
+    budget[0] -= 1
+    time.sleep(1.5)
+    return True
+
+
+def _stale_task_xml_candidates(inventory: str) -> tuple[int, list[str]]:
+    """只接受固定目录/精确命名的文件，使用 guest 时间防止宿主时钟偏差。"""
+
+    lines = inventory.splitlines()
+    if not lines or re.fullmatch(r"[0-9]{9,12}", lines[0]) is None:
+        raise ValueError("invalid guest clock")
+    cutoff = int(lines[0]) - TASK_XML_RETENTION_SEC
+    candidates: dict[str, int] = {}
+    for line in lines[1:]:
+        modified, separator, path = line.partition("|")
+        if (
+            separator
+            and modified.isascii()
+            and modified.isdecimal()
+            and TASK_XML_OWNED_PATH.fullmatch(path)
+            and 0 < int(modified) < cutoff
+        ):
+            candidates[path] = int(modified)
+    return cutoff, sorted(candidates, key=lambda path: (candidates[path], path))
+
+
+def _cleanup_stale_task_xml(adb: AdbClient) -> dict[str, Any]:
+    """每轮仅在持有 Emulator 全局锁且环境合同通过后调用；不递归、不跟随链接。"""
+
+    summary: dict[str, Any] = {"status": "ok", "removed": 0, "skipped": 0, "failed": 0, "deferred": 0}
+    scan = (
+        "date +%s || exit 1; "
+        f"for path in {TASK_UI_HIERARCHY_PATH}*; do "
+        '[ -f "$path" ] && [ ! -L "$path" ] || continue; '
+        'stat -c "%Y|%n" "$path" || exit 1; done'
     )
-    if dumped.returncode != 0:
-        return {"surface": "unknown", "proof": "dump_failed", "selected_tab": ""}
-    hierarchy = adb.run(
-        "shell",
-        "cat",
-        TASK_UI_HIERARCHY_PATH,
-        timeout=15,
-        check=False,
-        sensitive=True,
+    try:
+        result = adb.run("shell", scan, timeout=15, check=False, sensitive=True)
+        if result.returncode != 0:
+            raise ValueError("inventory failed")
+        cutoff, eligible = _stale_task_xml_candidates(result.stdout)
+    except (AdbError, ValueError):
+        summary["status"] = "scan_failed"
+        adb.logger.warning("临时 XML 遗留清理：扫描未完成，下次运行重试")
+        return summary
+
+    paths = eligible[:TASK_XML_CLEANUP_LIMIT]
+    summary["deferred"] = len(eligible) - len(paths)
+    if paths:
+        # paths 全部通过上方绝对路径/数字/十六进制白名单，不能注入 shell。
+        # 删除前重新确认普通文件、非符号链接以及过期时间，避免扫描后状态变化。
+        command = (
+            "for path in " + " ".join(f"'{path}'" for path in paths) + "; do "
+            'if [ -f "$path" ] && [ ! -L "$path" ]; then '
+            'mtime=$(stat -c %Y "$path") || { printf "failed|%s\\n" "$path"; continue; }; '
+            f'if [ "$mtime" -lt {cutoff} ]; then '
+            'if rm -f "$path"; then printf "removed|%s\\n" "$path"; '
+            'else printf "failed|%s\\n" "$path"; fi; '
+            'else printf "skipped|%s\\n" "$path"; fi; '
+            'else printf "skipped|%s\\n" "$path"; fi; done'
+        )
+        try:
+            result = adb.run("shell", command, timeout=25, check=False, sensitive=True)
+            outcomes = {}
+            for line in result.stdout.splitlines():
+                status, _, path = line.partition("|")
+                if status in {"removed", "skipped", "failed"} and path in paths:
+                    outcomes[path] = status
+            for path in paths:
+                summary[outcomes.get(path, "failed")] += 1
+            if result.returncode != 0 or summary["failed"]:
+                summary["status"] = "partial"
+        except AdbError:
+            summary["status"] = "delete_unconfirmed"
+            adb.logger.warning("临时 XML 遗留清理：删除结果未确认，下次运行重试")
+            return summary
+
+    log = adb.logger.warning if summary["failed"] else adb.logger.info
+    log(
+        "临时 XML 遗留清理 retention_hours=24 removed=%d skipped=%d failed=%d deferred=%d",
+        summary["removed"], summary["skipped"], summary["failed"], summary["deferred"],
     )
-    if hierarchy.returncode != 0:
-        return {"surface": "unknown", "proof": "read_failed", "selected_tab": ""}
-    return _task_surface_from_accessibility(hierarchy.stdout)
+    return summary
+
+
+def _read_task_accessibility(adb: AdbClient) -> dict[str, Any]:
+    """只使用本次成功生成的语义树；dump 的 exit=0 并不保证写出了 XML。"""
+
+    # Android 的 dump 在 null root / idle 超时时可能正常 return (exit=0)，
+    # 并留下旧文件。唯一文件名和成功确认双重阻止把历史频道/已签状态当当前帧。
+    path = f"{TASK_UI_HIERARCHY_PATH}.{os.getpid()}.{os.urandom(12).hex()}.xml"
+    failed = {"surface": "unknown", "selected_tab": ""}
+    collector = getattr(adb, "evidence", None)
+
+    def observed(evidence):
+        if collector is not None:
+            collector.observe("semantic", evidence)
+        return evidence
+
+    phase = "dump"
+    try:
+        dumped = adb.run(
+            "shell", "uiautomator", "dump", path,
+            timeout=25, check=False, sensitive=True,
+        )
+        if dumped.returncode != 0:
+            adb.logger.info("界面语义采集未完成 proof=dump_failed；本轮不使用底栏证据")
+            return observed({**failed, "proof": "dump_failed"})
+        confirmation = re.search(
+            r"UI (?:hierchary|hierarchy) dumped to:\s*" + re.escape(path) + r"(?:\s|$)",
+            dumped.stdout,
+        )
+        if confirmation is None or "ERROR:" in dumped.stdout + dumped.stderr:
+            adb.logger.info("界面语义采集未完成 proof=dump_unconfirmed；已拒绝历史 XML")
+            return observed({**failed, "proof": "dump_unconfirmed"})
+        phase = "read"
+        hierarchy = adb.run(
+            "shell", "cat", path, timeout=15, check=False, sensitive=True,
+        )
+        if hierarchy.returncode != 0:
+            return observed({**failed, "proof": "read_failed"})
+        evidence = _task_surface_from_accessibility(hierarchy.stdout)
+        try:
+            nodes = list(ET.fromstring(hierarchy.stdout).iter("node"))
+            evidence["node_count"] = len(nodes)
+            evidence["target_package_seen"] = any(node.get("package") == PACKAGE for node in nodes)
+        except ET.ParseError:
+            pass
+        if collector is not None:
+            collector.hierarchy(hierarchy.stdout)
+        return observed(evidence)
+    except AdbError:
+        adb.logger.info("界面语义采集未完成 proof=%s_adb_error", phase)
+        return observed({**failed, "proof": f"{phase}_adb_error"})
+    finally:
+        try:
+            removed = adb.run("shell", "rm", "-f", path, timeout=8, check=False, sensitive=True)
+            if removed.returncode != 0:
+                adb.logger.warning("本次临时 XML 删除失败，将由后续过期清理回收")
+        except AdbError:
+            adb.logger.warning("本次临时 XML 删除未确认，将由后续过期清理回收")
 
 
 def _wait_task_semantic_surface(
     adb: AdbClient,
     *,
-    timeout: float = 12,
+    timeout: float = 20,
     interval: float = 1.0,
 ) -> tuple[str, dict[str, Any]]:
     """读取任务页语义树；没有直接证据时 fail-closed，不把历史勾选算成功。"""
 
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     last: dict[str, Any] = {"surface": "unknown", "proof": "not_read"}
+    previous = ""
+    consecutive = 0
+    ad_budget = [3]
     while time.monotonic() < deadline:
         last = _read_task_accessibility(adb)
+        if _close_verified_interstitial(adb, last, ad_budget):
+            previous = ""
+            consecutive = 0
+            continue
         surface = str(last.get("surface") or "unknown")
-        if surface in {"task_ready", "task_signed"}:
+        consecutive = consecutive + 1 if surface == previous else 1
+        previous = surface
+        # 初入任务页的默认“签到”按钮可能早于服务端状态加载；先观察再决定。
+        ready_settled = surface != "task_ready" or time.monotonic() - started >= 8
+        if surface in {"task_ready", "task_signed"} and consecutive >= 2 and ready_settled:
             adb.logger.info(
                 "任务状态语义复核 surface=%s proof=%s",
                 surface,
@@ -718,6 +935,8 @@ def _check_environment(adb: AdbClient) -> dict[str, Any]:
     density = adb.run("shell", "wm", "density").stdout
     api = adb.run("shell", "getprop", "ro.build.version.sdk").stdout.strip()
     package = adb.run("shell", "dumpsys", "package", PACKAGE, timeout=35).stdout
+    versions = set(re.findall(r"^\s*versionName=([^\s]+)", package, re.MULTILINE))
+    version = next(iter(versions)) if len(versions) == 1 else "unknown"
     mismatches: list[str] = []
     if state != "device":
         mismatches.append(f"state={state}")
@@ -729,8 +948,11 @@ def _check_environment(adb: AdbClient) -> dict[str, Any]:
         mismatches.append("density")
     if api != LOCKED_API:
         mismatches.append(f"api={api}")
-    if f"versionName={LOCKED_VERSION}" not in package:
-        mismatches.append("version")
+    if version not in SUPPORTED_APP_VERSIONS:
+        mismatches.append(
+            f"version={version}（仅支持原包正式版 1.0.0.7 / 1.0.0.8，"
+            "不支持独立公测版）"
+        )
     if mismatches:
         raise ScriptError("环境合同不匹配: " + ",".join(mismatches))
     return {
@@ -738,7 +960,7 @@ def _check_environment(adb: AdbClient) -> dict[str, Any]:
         "size": f"{LOCKED_WIDTH}x{LOCKED_HEIGHT}",
         "density": LOCKED_DENSITY,
         "api": int(LOCKED_API),
-        "version": LOCKED_VERSION,
+        "version": version,
     }
 
 
@@ -778,6 +1000,7 @@ def _dismiss_announcements(
     stale_grace_sec: float = 15.0,
 ) -> int:
     closed = 0
+    ad_budget = [3]
     started_at = time.monotonic()
     deadline = started_at + timeout
     next_progress_log = started_at + 30
@@ -817,6 +1040,8 @@ def _dismiss_announcements(
         now = time.monotonic()
         if now >= next_semantic_probe:
             semantic = _read_task_accessibility(adb)
+            if _close_verified_interstitial(adb, semantic, ad_budget):
+                continue
             selected_tab = str(semantic.get("selected_tab") or "")
             if selected_tab in ROOT_NAV_TABS:
                 adb.logger.info(
@@ -839,6 +1064,10 @@ def _dismiss_announcements(
 def _log_ui_evidence(adb: AdbClient, phase: str, evidence: dict[str, Any]) -> None:
     """只记录不含账号/截图的分类证据，便于直接从管家日志复盘。"""
 
+    collector = getattr(adb, "evidence", None)
+    if collector is not None:
+        collector.stage(phase)
+        collector.observe("visual", evidence)
     logger = getattr(adb, "logger", None)
     if logger is None:
         return
@@ -875,6 +1104,7 @@ def _navigate_my(
     back_presses = 0
     announcement_streak = 0
     nav_taps = 0
+    ad_budget = [3]
     next_semantic_probe = time.monotonic()
     last_surface = "unknown"
     last_logged_surface = ""
@@ -926,7 +1156,13 @@ def _navigate_my(
         now = time.monotonic()
         if surface == "unknown" and now >= next_semantic_probe:
             semantic = _read_task_accessibility(adb)
+            if _close_verified_interstitial(adb, semantic, ad_budget):
+                continue
             selected_tab = str(semantic.get("selected_tab") or "")
+            adb.logger.info(
+                "导航语义 phase=navigate_my selected_tab=%s proof=%s taps=%d",
+                selected_tab or "none", semantic.get("proof"), nav_taps,
+            )
             next_semantic_probe = now + 5
             if selected_tab in ROOT_NAV_TABS - {"my"}:
                 if nav_taps >= 6:
@@ -951,22 +1187,33 @@ def _navigate_my(
 def _ensure_email_form(adb: AdbClient, worker: OcrWorker) -> None:
     adb.tap(235, 210)
     _, evidence, _ = _wait_surface(adb, worker, {"login_form"}, timeout=10)
-    mode = str(evidence.get("login_mode"))
-    # 初次分类若恰好落在 unknown，最多需要“邮箱→手机→邮箱”两次切换才能
-    # 回到确定状态；第三轮只做终态检查，不会多点一次。
-    for attempt in range(3):
-        if mode == "email":
+    deadline = time.monotonic() + 25
+    next_switch = 0.0
+    switches = 0
+    last_mode = ""
+    while time.monotonic() < deadline:
+        surface = str(evidence.get("surface"))
+        mode = str(evidence.get("login_mode") or "unknown")
+        if mode != last_mode:
+            logger = getattr(adb, "logger", None)
+            if logger:
+                logger.info("登录模式复核 surface=%s mode=%s switches=%d", surface, mode, switches)
+            last_mode = mode
+        if surface == "login_form" and mode == "email":
             return
-        if attempt == 2:
-            break
-        adb.tap(150, 746)
-        time.sleep(1.2)
-        _, evidence, _ = _wait_surface(adb, worker, {"login_form"}, timeout=5)
-        mode = str(evidence.get("login_mode"))
-    raise ScriptError("无法把登录表单切换为邮箱模式")
+        if surface == "login_form" and mode == "phone" and switches < 2 and time.monotonic() >= next_switch:
+            adb.tap(150, 746)
+            switches += 1
+            next_switch = time.monotonic() + 12
+        time.sleep(1)
+        evidence = worker.request("ui", adb.screenshot())
+    raise ScriptError(f"邮箱登录模式等待超时 last={last_mode} switches={switches}")
 
 
 def _fill_credentials(adb: AdbClient, account: str, password: str) -> None:
+    collector = getattr(adb, "evidence", None)
+    if collector is not None:
+        collector.credentials(True)
     adb.tap(250, 423)
     time.sleep(0.5)
     adb.select_all()
@@ -1022,10 +1269,17 @@ def _wait_login_outcome(
     pending_since: float | None = None
     pending_back_probed = False
     home_tapped = False
+    ad_budget = [3]
+    next_semantic_probe = 0.0
     last: dict[str, Any] = {"surface": "unknown"}
     while time.monotonic() < deadline:
         last = worker.request("ui", adb.screenshot())
         surface = str(last.get("surface"))
+        if surface == "unknown" and time.monotonic() >= next_semantic_probe:
+            semantic = _read_task_accessibility(adb)
+            next_semantic_probe = time.monotonic() + 5
+            if _close_verified_interstitial(adb, semantic, ad_budget):
+                continue
         if surface in {"my_logged_in", "my_logged_out"}:
             return surface, last
         if surface == "home" and not home_tapped:
@@ -1192,6 +1446,7 @@ def _navigate_task(
     deadline = time.monotonic() + 75
     announcement_streak = 0
     nav_taps = 0
+    ad_budget = [3]
     next_semantic_probe = 0.0
     last_surface = "unknown"
     last_logged_surface = ""
@@ -1238,8 +1493,16 @@ def _navigate_task(
         # 因而不再重试，最终空等 75 秒。unknown 时不盲点；只有 accessibility
         # 明确仍在任一非任务底栏页才重试，若任务页语义已出现则直接进入后续复核。
         now = time.monotonic()
-        if surface == "unknown" and nav_taps > 0 and now >= next_semantic_probe:
+        # 1.0.0.8 可能直接停在结构已变化的任务页（包括恢复后的首帧）。
+        # 语义读取不再依赖本轮先点过底栏；仍只在确认根底栏后导航。
+        if surface == "unknown" and now >= next_semantic_probe:
             semantic = _read_task_accessibility(adb)
+            if _close_verified_interstitial(adb, semantic, ad_budget):
+                continue
+            adb.logger.info(
+                "导航语义 phase=navigate_task selected_tab=%s proof=%s taps=%d",
+                semantic.get("selected_tab") or "none", semantic.get("proof"), nav_taps,
+            )
             next_semantic_probe = now + 5
             semantic_surface = str(semantic.get("surface") or "unknown")
             if semantic_surface in {"task_ready", "task_signed"}:
@@ -1277,15 +1540,56 @@ def _navigate_task(
     )
 
 
-def _perform_daily_checkin(adb: AdbClient, worker: OcrWorker) -> dict[str, Any]:
+def _wait_checkin_outcome(adb: AdbClient, worker: OcrWorker) -> dict[str, Any]:
+    """点击后并行观察视觉和新鲜语义；不因视觉 unknown 阻断成功复核。"""
+
+    deadline = time.monotonic() + 60
+    success_dialog_seen = False
+    dialog_closes = 0
+    signed_samples = 0
+    ad_budget = [3]
+    last: dict[str, Any] = {"proof": "not_read"}
+    while time.monotonic() < deadline:
+        visual = worker.request("ui", adb.screenshot())
+        if visual.get("surface") == "task_success_dialog":
+            success_dialog_seen = True
+            if dialog_closes >= 3:
+                raise ScriptError("签到后成功弹窗关闭未完成；不重复点击签到")
+            adb.key("4")
+            dialog_closes += 1
+            signed_samples = 0
+            time.sleep(1)
+            continue
+        last = _read_task_accessibility(adb)
+        if _close_verified_interstitial(adb, last, ad_budget):
+            signed_samples = 0
+            continue
+        adb.logger.info(
+            "签到后复核 visual=%s semantic=%s proof=%s",
+            visual.get("surface"), last.get("surface"), last.get("proof"),
+        )
+        signed_samples = signed_samples + 1 if last.get("surface") == "task_signed" else 0
+        if signed_samples >= 2:
+            return {
+                "checked_in": True,
+                "already_checked_in": False,
+                "success_dialog_seen": success_dialog_seen,
+                "checkin_confidence": visual.get("confidence"),
+                "checkin_proof": last.get("proof"),
+            }
+        time.sleep(1)
+    raise ScriptError(
+        "签到点击已发出，但未取得稳定的今日已签到证据；不重复点击。"
+        f"last={last.get('surface', 'unknown')} proof={last.get('proof')}"
+    )
+
+
+def _perform_daily_checkin(adb: AdbClient, worker: OcrWorker, prepared=None) -> dict[str, Any]:
     """进入任务中心，以视觉定位、语义树定状态，幂等执行一次签到。"""
 
-    surface, evidence, _ = _navigate_task(adb, worker)
+    surface, evidence, _ = prepared if prepared is not None else _navigate_task(adb, worker)
     if surface == "task_success_dialog":
         adb.key("4")
-        surface, evidence, _ = _wait_surface(
-            adb, worker, {"task_signed", "task_page"}, timeout=8
-        )
     visual_surface = surface
     surface, semantic_evidence = _wait_task_semantic_surface(adb)
     if surface != visual_surface:
@@ -1304,33 +1608,38 @@ def _perform_daily_checkin(adb: AdbClient, worker: OcrWorker) -> dict[str, Any]:
 
     # 只有 accessibility 明确暴露顶部“签到”按钮才点击每日唯一动作；
     # 历史奖励勾选、未知页面或单一视觉模板都不会触发。
+    collector = getattr(adb, "evidence", None)
+    if collector is not None:
+        collector.stage("checkin_dispatch")
+        collector.click_state = "dispatch_started"
     adb.tap(360, 247)
-    surface, evidence, _ = _wait_surface(
-        adb,
-        worker,
-        {"task_success_dialog", "task_signed", "task_page"},
-        timeout=60,
-    )
-    success_dialog_seen = surface == "task_success_dialog"
-    if success_dialog_seen:
-        adb.key("4")
-        surface, evidence, _ = _wait_surface(
-            adb, worker, {"task_signed", "task_page"}, timeout=10
-        )
-    visual_surface = surface
-    surface, semantic_evidence = _wait_task_semantic_surface(adb)
-    if surface != "task_signed":
-        raise ScriptError(
-            "签到点击后未得到今日已签到语义证据: "
-            f"visual={visual_surface}, semantic={surface}"
-        )
-    return {
-        "checked_in": True,
-        "already_checked_in": False,
-        "success_dialog_seen": success_dialog_seen,
-        "checkin_confidence": evidence.get("confidence"),
-        "checkin_proof": semantic_evidence.get("proof"),
-    }
+    if collector is not None:
+        collector.click_state = "command_returned"
+        collector.stage("checkin_verify")
+    adb.logger.info("今日签到点击已发出；开始视觉/语义双通道后置复核，不重复点击")
+    return _wait_checkin_outcome(adb, worker)
+
+
+def _navigation_with_recovery(adb: AdbClient, action, recover, budget: list[int]):
+    """每轮最多恢复一次 App，仅包裹签到点击前导航；不清数据、不重复业务动作。"""
+    try:
+        return action()
+    except ScriptError as exc:
+        collector = getattr(adb, "evidence", None)
+        if collector is not None and budget[0] > 0:
+            collector.capture("recovery", exc, adb=adb)
+        try:
+            windows = adb.run("shell", "dumpsys", "window", "displays", timeout=10, check=False, sensitive=True).stdout
+            focused = next((line for line in windows.splitlines() if "mCurrentFocus=" in line), "")
+            adb.logger.warning("导航失败现场 target_focused=%s focus_record_present=%s", PACKAGE in focused, bool(focused))
+        except (AdbError, AttributeError):
+            adb.logger.warning("导航失败现场：焦点采集未完成")
+        if budget[0] <= 0:
+            raise
+        budget[0] -= 1
+        adb.logger.warning("签到点击前导航失败；仅重启 App 恢复一次，不清账户数据")
+        recover()
+        return action()
 
 
 def _build_lifecycle(
@@ -1359,7 +1668,7 @@ def _build_lifecycle(
     return lifecycle, lock_timeout
 
 
-def run(config: dict[str, Any], context: Any) -> RunResult:
+def _run_legacy(config: dict[str, Any], context: Any) -> RunResult:
     logger: logging.Logger = context.logger
     if context.run_id == 0 and context.instance_id == 0:
         return RunResult(success=True, message="dry-run OK")
@@ -1375,12 +1684,15 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
     adb_path = str(config.get("adb_path") or "/opt/android-sdk/platform-tools/adb")
     serial = str(config.get("adb_serial") or LOCKED_SERIAL)
     adb = AdbClient(adb_path, serial, logger)
+    diagnostics = FailureEvidence(context, logger, package=PACKAGE, version=SCRIPT_VERSION)
+    adb.evidence = diagnostics
     lifecycle: EmulatorLifecycle | None = None
     account_rebind_attempted = False
 
     try:
         account = _normalized_account(config)
         python, solver, assets = ensure_ocr_runtime(config, context, logger)
+        diagnostics.python = python
         lifecycle, lock_timeout = _build_lifecycle(config, adb_path, serial, logger)
         result: RunResult | None = None
         with _sigterm_cleanup_guard(), ExclusiveFileLock(
@@ -1388,9 +1700,13 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
         ):
             ready = False
             try:
+                diagnostics.cleanup()
+                diagnostics.stage("emulator_start")
                 lifecycle.ensure_ready()
                 ready = True
+                diagnostics.stage("environment_check")
                 environment = _check_environment(adb)
+                _cleanup_stale_task_xml(adb)
                 expected_binding = _expected_binding(account, lifecycle.avd_name)
                 binding = _read_account_binding(adb)
                 rebind_required = False
@@ -1404,15 +1720,21 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
                             _validate_account_binding(binding, expected_binding)
                         _require_login_password(config)
 
-                with OcrWorker(python, solver, assets) as worker:
+                with OcrWorker(python, solver, assets) as worker, diagnostics.guard(adb):
+                    worker.evidence = diagnostics
+                    diagnostics.stage("app_start")
                     _launch_app(adb)
+                    navigation_recovery_budget = [1]
                     app_ready_timeout = _bounded_int(
                         config, "app_ready_timeout_sec", 240, 120, 480
                     )
-                    closed = _dismiss_announcements(
-                        adb, worker, timeout=app_ready_timeout
+                    def ready_my(stale=None):
+                        count = _dismiss_announcements(adb, worker, timeout=app_ready_timeout, stale_surface=stale)
+                        return count, *_navigate_my(adb, worker)
+
+                    closed, surface, login_evidence, my_png = _navigation_with_recovery(
+                        adb, ready_my, lambda: _launch_app(adb, force=True), navigation_recovery_budget,
                     )
-                    surface, login_evidence, my_png = _navigate_my(adb, worker)
                     if rebind_required:
                         if surface == "my_logged_in":
                             old_signature = _profile_signature(worker, my_png)
@@ -1425,15 +1747,10 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
                         _reset_app_for_account_rebind(adb)
                         binding = None
                         _launch_app(adb, force=True)
-                        closed += _dismiss_announcements(
-                            adb,
-                            worker,
-                            timeout=app_ready_timeout,
-                            stale_surface=surface,
+                        extra, surface, login_evidence, my_png = _navigation_with_recovery(
+                            adb, lambda: ready_my(surface), lambda: _launch_app(adb, force=True), navigation_recovery_budget,
                         )
-                        surface, login_evidence, my_png = _navigate_my(
-                            adb, worker
-                        )
+                        closed += extra
                         if surface != "my_logged_out":
                             raise ScriptError(
                                 "清理旧账户后 App 仍不是未登录状态，已停止换绑"
@@ -1454,9 +1771,11 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
                             "confidence"
                         )
                     else:
+                        diagnostics.stage("login")
                         login_result = _login_with_captcha(
                             adb, worker, config, logger
                         )
+                        diagnostics.credentials(False)
                         _, _, my_png = _wait_surface(
                             adb, worker, {"my_logged_in"}, timeout=12
                         )
@@ -1475,7 +1794,18 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
                         else:
                             _verify_profile_signature(binding, signature)
 
-                    checkin_result = _perform_daily_checkin(adb, worker)
+                    def recover_task_navigation():
+                        _launch_app(adb, force=True)
+                        _, recovered_surface, _, recovered_png = ready_my()
+                        if recovered_surface != "my_logged_in":
+                            raise ScriptError("导航恢复后会话已失效；停止本轮，不重复登录/签到")
+                        _verify_profile_signature(binding, _profile_signature(worker, recovered_png))
+
+                    task_surface = _navigation_with_recovery(
+                        adb, lambda: _navigate_task(adb, worker), recover_task_navigation, navigation_recovery_budget,
+                    )
+                    diagnostics.stage("checkin_prepare")
+                    checkin_result = _perform_daily_checkin(adb, worker, task_surface)
                     already_checked_in = bool(
                         checkin_result.get("already_checked_in")
                     )
@@ -1498,19 +1828,28 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
                             **checkin_result,
                         },
                     )
+            except BaseException as exc:
+                diagnostics.capture("failure", exc, adb=adb if ready else None,
+                                    fast=isinstance(exc, (SystemExit, KeyboardInterrupt)))
+                raise
             finally:
                 if ready or lifecycle.started_by_run:
                     lifecycle.stop()
         if result is None:
             raise ScriptError("签到流程未生成结果")
         result.data["emulator"] = lifecycle.report()
+        if diagnostics.bundles:
+            result.data["diagnostics"] = diagnostics.bundles
         return result
     except (ScriptError, EmulatorLifecycleError) as exc:
+        diagnostics.capture("failure", exc)
         logger.error("动漫共和国登录保活失败：%s", exc)
         data: dict[str, Any] = {
             "action": "daily_checkin",
             "error_class": type(exc).__name__,
             "account_rebind_attempted": account_rebind_attempted,
+            "diagnostics": diagnostics.bundles,
+            "checkin_click_state": diagnostics.click_state,
         }
         if lifecycle is not None:
             data["emulator"] = lifecycle.report()
@@ -1520,11 +1859,14 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
             data=data,
         )
     except Exception as exc:  # 平台边界：未知异常仍返回结构化 failure
+        diagnostics.capture("failure", exc)
         logger.exception("动漫共和国登录保活出现未预期异常")
         data = {
             "action": "daily_checkin",
             "error_class": type(exc).__name__,
             "account_rebind_attempted": account_rebind_attempted,
+            "diagnostics": diagnostics.bundles,
+            "checkin_click_state": diagnostics.click_state,
         }
         if lifecycle is not None:
             data["emulator"] = lifecycle.report()
@@ -1533,6 +1875,20 @@ def run(config: dict[str, Any], context: Any) -> RunResult:
             message=f"{type(exc).__name__}: {exc}"[:512],
             data=data,
         )
+
+
+def run(config: dict[str, Any], context: Any) -> RunResult:
+    variant = config.get("app_variant", "beta")
+    if variant == "legacy":
+        return _run_legacy(config, context)
+    if variant != "beta":
+        return RunResult(False, "app_variant 只能为 beta 或 legacy；未操作 App")
+    from helpers.beta_app import run_beta
+
+    return run_beta(
+        config, context, adb_factory=AdbClient, result_type=RunResult,
+        lifecycle_factory=_build_lifecycle, signal_guard=_sigterm_cleanup_guard,
+    )
 
 
 if __name__ == "__main__":
