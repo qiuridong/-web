@@ -1,3 +1,7 @@
+> **2026-10-03 注**：本文的视觉规范（配色、字体、组件外观）已过时，当前视觉与写法约定以
+> [2026-10-03-Aurora前端重构.md](2026-10-03-Aurora前端重构.md) 为准，数据展示约束见
+> [2026-09-09-SIGNAL前端重构.md](2026-09-09-SIGNAL前端重构.md)。页面信息架构部分仍可参考。
+
 # 签到脚本聚合管理面板 — 前端 UI/UX 设计文档 v2.0(React 版)
 
 > 本文档为编码 Agent 的设计契约。技术栈已锁定:**React 18 + Vite + TypeScript + React Router 7 + Zustand + TanStack Query 5 + shadcn/ui + Tailwind v4**。后端 FastAPI + REST + SSE。

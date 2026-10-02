@@ -4,6 +4,8 @@ description: 全屏壁纸背景统一 + 手机端响应式收尾 + 运行取消 
 type: project
 ---
 
+> **归档于 2026-10-03**：以下为当日之前的完整原文，内容未删改，仅把相对链接改为从 `归档/` 出发。当前状态见 [../../README.md](../../README.md)。
+
 # 分支:feat/ui-fullbg-mobile-runcancel
 
 ## 目标
