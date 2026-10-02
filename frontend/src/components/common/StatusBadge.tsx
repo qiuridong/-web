@@ -18,6 +18,9 @@ import { cn } from '@/lib/utils';
 export type Status =
   | 'success'
   | 'failure'
+  | 'error'
+  | 'timeout'
+  | 'cancelled'
   | 'running'
   | 'pending'
   | 'disabled'
@@ -44,6 +47,9 @@ interface StatusMeta {
 const STATUS_META: Record<Status, StatusMeta> = {
   success: { label: '成功', dotColor: 'text-success', pulse: false },
   failure: { label: '失败', dotColor: 'text-danger', pulse: false },
+  error: { label: '错误', dotColor: 'text-danger', pulse: false },
+  timeout: { label: '超时', dotColor: 'text-warning', pulse: false },
+  cancelled: { label: '已取消', dotColor: 'text-muted-foreground', pulse: false },
   running: { label: '运行中', dotColor: 'text-info', pulse: true },
   pending: { label: '等待中', dotColor: 'text-warning', pulse: true },
   disabled: { label: '已禁用', dotColor: 'text-muted-foreground', pulse: false },

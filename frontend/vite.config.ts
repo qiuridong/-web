@@ -14,8 +14,9 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: false,
-    host: true,
+    host: '127.0.0.1',
     proxy: {
+      '/ready': { target: 'http://localhost:8000', changeOrigin: true },
       // 普通 REST 请求 → FastAPI
       '/api': {
         target: 'http://localhost:8000',

@@ -19,19 +19,22 @@ import {
 import { toast } from 'sonner';
 
 import { apiClient } from '@/api/client';
+import type { components } from '@/api/schema';
 import { formatError } from '@/lib/error';
 
 // ====================== 类型 ======================
 
 export interface SettingValue {
+  applies?: 'immediate' | 'next_run' | 'next_login' | 'restart';
   key: string;
   value: unknown;
   description?: string | null;
   is_secret: boolean;
-  updated_at?: string;
+  updated_at?: string | null;
 }
 
 export type SettingsMap = Record<string, SettingValue>;
+export type BackupImportResponse = components['schemas']['BackupImportResponse'];
 
 export interface ChangePasswordPayload {
   old_password: string;
@@ -42,38 +45,22 @@ export interface ChangePasswordPayload {
 
 async function fetchSettings(signal?: AbortSignal): Promise<SettingsMap> {
   const { data, error, response } = await apiClient.GET(
-    '/api/v1/settings' as never,
-    { signal } as never,
+    '/api/v1/settings',
+    { signal },
   );
-  if (error) {
+  if (error || !data) {
     throw Object.assign(new Error(formatError(error)), {
       status: response?.status,
       detail: error,
     });
   }
-  // 后端可能返回 [{key, value, ...}] 或 {key1: {value...}, ...}
-  if (Array.isArray(data)) {
-    const m: SettingsMap = {};
-    for (const it of data as SettingValue[]) {
-      if (it && typeof it.key === 'string') m[it.key] = it;
-    }
-    return m;
-  }
-  if (data && typeof data === 'object' && 'items' in (data as object)) {
-    const items = (data as { items: SettingValue[] }).items ?? [];
-    const m: SettingsMap = {};
-    for (const it of items) {
-      if (it && typeof it.key === 'string') m[it.key] = it;
-    }
-    return m;
-  }
-  return (data ?? {}) as SettingsMap;
+  return Object.fromEntries(data.items.map((item) => [item.key, { ...item, value: item.value ?? null }]));
 }
 
 async function fetchSetting(key: string, signal?: AbortSignal): Promise<SettingValue> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/settings/${key}` as never,
-    { signal } as never,
+    '/api/v1/settings/{key}',
+    { params: { path: { key } }, signal },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -86,8 +73,8 @@ async function fetchSetting(key: string, signal?: AbortSignal): Promise<SettingV
 
 async function putSetting(key: string, value: unknown): Promise<SettingValue> {
   const { data, error, response } = await apiClient.PUT(
-    `/api/v1/settings/${key}` as never,
-    { body: { value } } as never,
+    '/api/v1/settings/{key}',
+    { params: { path: { key } }, body: { value } },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -100,8 +87,8 @@ async function putSetting(key: string, value: unknown): Promise<SettingValue> {
 
 async function postChangePassword(payload: ChangePasswordPayload): Promise<void> {
   const { error, response } = await apiClient.POST(
-    '/api/v1/auth/change-password' as never,
-    { body: payload } as never,
+    '/api/v1/auth/change-password',
+    { body: payload },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -116,7 +103,7 @@ async function postChangePassword(payload: ChangePasswordPayload): Promise<void>
  * 不走 apiClient 是因为 openapi-fetch 不友好处理 binary blob;改 fetch 直调
  */
 async function downloadBackup(): Promise<void> {
-  const res = await fetch('/api/v1/settings/backup/export', {
+  const res = await fetch(`${import.meta.env.VITE_API_BASE ?? ''}/api/v1/settings/backup/export`, {
     method: 'POST',
     credentials: 'include',
     headers: { 'X-Requested-With': 'fetch', Accept: 'application/zip' },
@@ -138,25 +125,31 @@ async function downloadBackup(): Promise<void> {
   }, 1500);
 }
 
-async function uploadRestore(file: File, overwrite: boolean): Promise<void> {
+async function uploadRestore(file: File): Promise<BackupImportResponse> {
   const fd = new FormData();
   fd.append('file', file);
-  fd.append('overwrite', String(overwrite));
-  const res = await fetch('/api/v1/settings/backup/import', {
+  const res = await fetch(`${import.meta.env.VITE_API_BASE ?? ''}/api/v1/settings/backup/import`, {
     method: 'POST',
     credentials: 'include',
     headers: { 'X-Requested-With': 'fetch' },
     body: fd,
   });
   if (!res.ok) {
-    let detail = '';
+    let detail: unknown;
     try {
-      detail = (await res.json()).detail ?? '';
+      detail = await res.json();
     } catch {
       // ignore
     }
-    throw new Error(`备份恢复失败 (HTTP ${res.status})${detail ? `:${detail}` : ''}`);
+    throw Object.assign(new Error(formatError(detail) || `备份暂存失败 (HTTP ${res.status})`), {
+      status: res.status, detail,
+    });
   }
+  const staged: BackupImportResponse = await res.json();
+  if (res.status !== 202 || !staged.parsed || typeof staged.message !== 'string') {
+    throw new Error('备份导入响应格式不正确；当前恢复状态未确认');
+  }
+  return staged;
 }
 
 // ====================== Query keys ======================
@@ -220,16 +213,14 @@ export function useBackupExport(): UseMutationResult<void, Error, void> {
 }
 
 export function useBackupImport(): UseMutationResult<
-  void,
+  BackupImportResponse,
   Error,
   { file: File; overwrite: boolean }
 > {
-  const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ file, overwrite }) => uploadRestore(file, overwrite),
+    mutationFn: ({ file }) => uploadRestore(file),
     onSuccess: () => {
-      void qc.invalidateQueries();
-      toast.success('备份已恢复;部分配置可能需要重启或重新登录');
+      toast.info('备份已暂存，尚未恢复', { description: '当前数据库未替换。请按返回的暂存目录与恢复步骤完成停服、替换和重启。' });
     },
   });
 }

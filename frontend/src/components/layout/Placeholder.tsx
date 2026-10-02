@@ -14,7 +14,7 @@ export interface PlaceholderProps {
 export function Placeholder({ title, hint }: PlaceholderProps) {
   return (
     <div className="flex min-h-[60vh] flex-col items-center justify-center gap-4 px-6 text-center">
-      <div className="flex items-center gap-2 text-xs uppercase tracking-widest text-muted-foreground">
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <span className="size-1.5 rounded-full bg-primary" />
         签到管家 · 骨架就绪
       </div>
@@ -31,19 +31,24 @@ export function Placeholder({ title, hint }: PlaceholderProps) {
 
 export function NotFoundPage() {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-4 px-6 text-center">
-      <h1 className="text-3xl font-semibold tracking-tight">404</h1>
-      <p className="max-w-md text-sm text-muted-foreground">
-        路径不存在。返回
-        <a className="ml-1 underline" href="/dashboard">
-          仪表盘
+    <div className="relative isolate flex min-h-dvh flex-col items-center justify-center gap-5 overflow-hidden bg-background px-6 text-center">
+      <div aria-hidden className="app-aurora" />
+      <p className="brand-text text-[88px] font-black leading-none sm:text-[120px]">404</p>
+      <div>
+        <h1 className="text-2xl font-bold">这个页面不存在</h1>
+        <p className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">链接可能已经失效，或者地址输入有误。</p>
+      </div>
+      <div className="flex flex-wrap justify-center gap-2">
+        <a
+          className="inline-flex h-10 items-center rounded-[10px] bg-primary px-4 text-sm font-medium text-primary-foreground shadow-brand"
+          href="/dashboard"
+        >
+          回到仪表盘
         </a>
-        {' 或 '}
-        <a className="underline" href="/login">
+        <a className="inline-flex h-10 items-center rounded-[10px] border border-border bg-card px-4 text-sm font-medium" href="/login">
           登录
         </a>
-        。
-      </p>
+      </div>
     </div>
   );
 }

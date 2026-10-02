@@ -194,13 +194,9 @@ export function DataTable<TData, TValue>({
           {hideColumnVisibility ? null : (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="ml-auto h-8 gap-1.5"
-                >
-                  <Settings2 className="size-3.5" strokeWidth={1.75} />
-                  <span>列</span>
+                <Button variant="outline" size="sm" className="ml-auto">
+                  <Settings2 aria-hidden />
+                  <span>显示列</span>
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-40">
@@ -231,14 +227,14 @@ export function DataTable<TData, TValue>({
             外层 overflow-hidden 只 clip border-radius;若 pageSize 高 + DataTable
             放进 fixed-height 容器,外层裁会丢底行 → 内层接管 y 才安全。
             对小 pageSize(默认 10)+ 无 fixed-height 容器场景行为不变(无副作用) */}
-      <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
+      <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
         <div className="overflow-auto">
         <Table>
           <TableHeader>
             {table.getHeaderGroups().map((hg) => (
               <TableRow
                 key={hg.id}
-                className="bg-muted/30 hover:bg-muted/30"
+                className="bg-surface-2 hover:bg-surface-2"
               >
                 {hg.headers.map((h) => {
                   const canSort = h.column.getCanSort();
@@ -247,8 +243,8 @@ export function DataTable<TData, TValue>({
                     <TableHead
                       key={h.id}
                       className={cn(
-                        'h-10 text-xs font-medium text-muted-foreground',
-                        canSort && 'cursor-pointer select-none',
+                        'h-10 first:pl-5 last:pr-5',
+                        canSort && 'cursor-pointer select-none hover:text-foreground',
                       )}
                       onClick={
                         canSort
@@ -306,14 +302,14 @@ export function DataTable<TData, TValue>({
                 <TableRow
                   key={row.id}
                   className={cn(
-                    'transition-colors',
+                    'group transition-colors',
                     onRowClick && 'cursor-pointer',
                   )}
                   onClick={onRowClick ? () => onRowClick(row.original) : undefined}
                   data-state={row.getIsSelected() ? 'selected' : undefined}
                 >
                   {row.getVisibleCells().map((cell) => (
-                    <TableCell key={cell.id} className="py-3 align-middle">
+                    <TableCell key={cell.id} className="py-3 align-middle first:pl-5 last:pr-5">
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </TableCell>
                   ))}
@@ -352,8 +348,8 @@ function DataTableSkeletonRows({
       {Array.from({ length: rows }).map((_, i) => (
         <TableRow key={`sk-${i}`} className="hover:bg-transparent">
           {Array.from({ length: columns }).map((__, j) => (
-            <TableCell key={`sk-${i}-${j}`} className="py-3">
-              <Skeleton className="h-4 w-full max-w-[120px]" />
+            <TableCell key={`sk-${i}-${j}`} className="py-3.5 first:pl-5 last:pr-5">
+              <Skeleton className="h-4 w-full max-w-[120px] rounded-md" />
             </TableCell>
           ))}
         </TableRow>
@@ -382,9 +378,9 @@ function DataTablePaginationBar<TData>({
   const to = Math.min(totalRows, (pageIndex + 1) * pageSize);
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
-      <div className="tabular-nums">
-        共 <span className="font-medium text-foreground">{totalRows}</span> 条
+    <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-[13px] text-muted-foreground">
+      <div className="num">
+        共 <span className="font-semibold text-foreground">{totalRows}</span> 条
         {totalRows > 0 ? (
           <span className="ml-2 text-muted-foreground/70">
             · 当前 {from}–{to}
@@ -393,7 +389,8 @@ function DataTablePaginationBar<TData>({
       </div>
       <div className="flex items-center gap-2">
         <select
-          className="h-7 rounded-md border border-input bg-background px-2 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+          aria-label="每页条数"
+          className="h-8 rounded-lg border border-input bg-card px-2 text-[13px] shadow-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
           value={pageSize}
           onChange={(e) => table.setPageSize(Number(e.target.value))}
         >
@@ -403,14 +400,13 @@ function DataTablePaginationBar<TData>({
             </option>
           ))}
         </select>
-        <span className="tabular-nums">
+        <span className="num">
           第 {pageIndex + 1} / {Math.max(1, pageCount)} 页
         </span>
         <div className="flex items-center gap-1">
           <Button
             variant="outline"
-            size="sm"
-            className="size-7 p-0"
+            size="icon-sm"
             disabled={!table.getCanPreviousPage()}
             onClick={() => table.previousPage()}
             aria-label="上一页"
@@ -419,8 +415,7 @@ function DataTablePaginationBar<TData>({
           </Button>
           <Button
             variant="outline"
-            size="sm"
-            className="size-7 p-0"
+            size="icon-sm"
             disabled={!table.getCanNextPage() && !isServer}
             onClick={() => table.nextPage()}
             aria-label="下一页"

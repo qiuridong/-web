@@ -349,7 +349,6 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
       downloadBlob(blob, 'my-script-template.zip');
     } catch (e) {
       // 极少失败,只 log
-      // eslint-disable-next-line no-console
       console.error('下载模板失败', e);
     } finally {
       setDownloadingTemplate(false);
@@ -491,7 +490,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
       <DialogContent className="max-w-xl gap-0 p-0">
         <DialogHeader className="border-b border-border px-6 py-4">
           <DialogTitle className="flex items-center gap-2 text-base">
-            <UploadIcon className="size-4 text-primary" strokeWidth={1.75} />
+            <UploadIcon className="size-4 text-primary" />
             添加脚本
           </DialogTitle>
           <DialogDescription className="text-xs">
@@ -508,7 +507,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                 navigate(`/scripts/${result.slug}`);
               }}
               onCloseAndRefresh={() => handleClose(false)}
-            />
+ />
           ) : phase === 'error' ? (
             <ErrorPanel
               message={errorMsg ?? '上传失败'}
@@ -519,7 +518,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                 setErrorDetail(null);
               }}
               onOpenGuide={() => setGuideOpen(true)}
-            />
+ />
           ) : (
             <>
               {/* 来源切换:本地文件 / 从 URL 导入(货架对接) */}
@@ -530,11 +529,11 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
               >
                 <TabsList className="grid w-full grid-cols-2">
                   <TabsTrigger value="file" className="gap-1.5 text-xs">
-                    <FolderUp className="size-3.5" strokeWidth={1.75} />
+                    <FolderUp className="size-3.5" />
                     本地文件
                   </TabsTrigger>
                   <TabsTrigger value="url" className="gap-1.5 text-xs">
-                    <Link2 className="size-3.5" strokeWidth={1.75} />
+                    <Link2 className="size-3.5" />
                     从 URL 导入
                   </TabsTrigger>
                 </TabsList>
@@ -543,22 +542,22 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
               {source === 'file' ? (
               <>
               {/* 工具栏:下载模板 + 开发指南 */}
-              <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/30 px-3 py-2">
-                <p className="mr-auto text-[11px] text-muted-foreground">
+              <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-2/60 px-3 py-2">
+                <p className="mr-auto text-xs text-muted-foreground">
                   第一次写脚本?先下载模板项目,改改 manifest + main.py 即可
                 </p>
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-7 gap-1.5 px-2 text-xs"
+                  className="h-8 gap-1.5 px-2 text-xs"
                   onClick={handleDownloadTemplate}
                   disabled={downloadingTemplate}
                 >
                   {downloadingTemplate ? (
-                    <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
+                    <Loader2 className="size-3.5 animate-spin" />
                   ) : (
-                    <Download className="size-3.5" strokeWidth={1.75} />
+                    <Download className="size-3.5" />
                   )}
                   下载模板项目
                 </Button>
@@ -566,10 +565,10 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-7 gap-1.5 px-2 text-xs"
+                  className="h-8 gap-1.5 px-2 text-xs"
                   onClick={() => setGuideOpen(true)}
                 >
-                  <BookOpen className="size-3.5" strokeWidth={1.75} />
+                  <BookOpen className="size-3.5" />
                   脚本开发指南
                 </Button>
               </div>
@@ -581,7 +580,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                   'mb-4 flex flex-col items-center justify-center gap-3 rounded-lg border-2 border-dashed px-6 py-8 text-center transition-colors',
                   isDragActive
                     ? 'border-primary bg-primary/5'
-                    : 'border-border bg-muted/20 hover:bg-muted/30',
+                    : 'border-border bg-muted/20 hover:bg-surface-2/60',
                 )}
               >
                 <input {...getInputProps()} />
@@ -591,7 +590,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                     isDragActive ? 'text-primary' : 'text-muted-foreground/60',
                   )}
                   strokeWidth={1.5}
-                />
+ />
                 <div className="space-y-1">
                   <p className="text-sm font-medium text-foreground">
                     {isDragActive ? '松开以选择' : '拖一个文件夹或 .zip 文件到这里'}
@@ -611,7 +610,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                     }}
                     disabled={busy}
                   >
-                    <FolderUp className="mr-1.5 size-3.5" strokeWidth={1.75} />
+                    <FolderUp className="mr-1.5 size-3.5" />
                     选择文件夹
                   </Button>
                   <Button
@@ -624,7 +623,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                     }}
                     disabled={busy}
                   >
-                    <Package className="mr-1.5 size-3.5" strokeWidth={1.75} />
+                    <Package className="mr-1.5 size-3.5" />
                     选 .zip
                   </Button>
                 </div>
@@ -637,7 +636,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                   analyzing={analyzing}
                   error={analyzeError}
                   missingRequired={missingRequired}
-                />
+ />
               ) : null}
 
               {/* 文件预览 */}
@@ -645,7 +644,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                 <div className="mb-4 rounded-md border border-border bg-card/50 p-3">
                   <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
                     <span className="flex items-center gap-1.5">
-                      <Files className="size-3.5" strokeWidth={1.75} />
+                      <Files className="size-3.5" />
                       即将上传 {files.length} 个文件,共 {formatBytes(totalSize)}
                     </span>
                     {!isUploading ? (
@@ -654,12 +653,12 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                         className="flex items-center gap-1 text-muted-foreground hover:text-foreground"
                         onClick={() => setFiles([])}
                       >
-                        <X className="size-3" strokeWidth={1.75} />
+                        <X className="size-3" />
                         清空
                       </button>
                     ) : null}
                   </div>
-                  <ul className="max-h-32 space-y-0.5 overflow-y-auto text-[11px]">
+                  <ul className="max-h-32 space-y-0.5 overflow-y-auto text-xs">
                     {files.slice(0, 30).map((f, i) => {
                       const rel =
                         (f as File & { webkitRelativePath?: string }).webkitRelativePath ||
@@ -698,11 +697,11 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                       urlError && 'border-danger focus-visible:ring-danger',
                     )}
                     disabled={busy}
-                  />
+ />
                   {urlError ? (
-                    <p className="text-[11px] text-danger">{urlError}</p>
+                    <p className="text-xs text-danger">{urlError}</p>
                   ) : (
-                    <p className="text-[11px] text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       后端会下载该 zip → 校验 manifest + dry-run → 入库(slug 取自 manifest)。
                       通常来自「脚本市场」一键安装或货架「导入到管家」。
                     </p>
@@ -727,11 +726,11 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                       slugError && 'border-danger focus-visible:ring-danger',
                     )}
                     disabled={busy}
-                  />
+ />
                   {slugError ? (
-                    <p className="text-[11px] text-danger">{slugError}</p>
+                    <p className="text-xs text-danger">{slugError}</p>
                   ) : (
-                    <p className="text-[11px] text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       规则:小写字母开头,可含小写字母 / 数字 / _ / -,长度 2-41
                     </p>
                   )}
@@ -744,10 +743,10 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                     checked={dryRun}
                     onCheckedChange={(v) => setDryRun(!!v)}
                     disabled={busy}
-                  />
+ />
                   <span className="cursor-pointer">
                     上传前自动 dry-run(推荐)
-                    <span className="ml-1 text-[11px] text-muted-foreground">
+                    <span className="ml-1 text-xs text-muted-foreground">
                       用 sandbox 跑一次,失败不入库
                     </span>
                   </span>
@@ -759,10 +758,10 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                     checked={force}
                     onCheckedChange={(v) => setForce(!!v)}
                     disabled={busy}
-                  />
+ />
                   <span className="cursor-pointer">
                     slug 已存在则覆盖(force)
-                    <span className="ml-1 text-[11px] text-muted-foreground">
+                    <span className="ml-1 text-xs text-muted-foreground">
                       旧文件会被替换,但 DB 实例配置保留
                     </span>
                   </span>
@@ -771,11 +770,11 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                 {/* 同步到节点(可选,可多选) — MVP 仅 UI 标记 */}
                 <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-2.5">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                    <Server className="size-3.5" strokeWidth={1.75} />
+                    <Server className="size-3.5" />
                     同步到节点(可选,可多选)
                   </div>
                   {enabledNodes.length === 0 ? (
-                    <p className="text-[11px] text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       暂无可用节点。可去 /nodes 创建,创建后此处自动出现。
                     </p>
                   ) : (
@@ -790,7 +789,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                             checked={selectedNodeIds.includes(n.id)}
                             onCheckedChange={(v) => toggleNodeId(n.id, !!v)}
                             disabled={busy}
-                          />
+ />
                           <label
                             htmlFor={`upload-node-${n.id}`}
                             className="flex flex-1 cursor-pointer items-center gap-2"
@@ -803,7 +802,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                                 · {n.name}
                               </span>
                             ) : null}
-                            <span className="ml-auto flex items-center gap-1.5 text-[10px]">
+                            <span className="ml-auto flex items-center gap-1.5 text-xs">
                               {n.is_local ? (
                                 <span className="rounded bg-primary/10 px-1 py-0.5 text-primary">
                                   本地
@@ -823,7 +822,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                       ))}
                     </ul>
                   )}
-                  <p className="text-[10.5px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     勾选后,上传成功立即把 slug 加入对应节点的待办队列,agent 长轮询(最长 30 秒)自动 Pull 同步。
                   </p>
                 </div>
@@ -834,7 +833,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                 <div className="mt-5 space-y-2">
                   <div className="flex items-center justify-between text-xs text-muted-foreground">
                     <span className="flex items-center gap-1.5">
-                      <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
+                      <Loader2 className="size-3.5 animate-spin" />
                       {source === 'url' ? '正在下载并入库...' : '正在上传...'}
                     </span>
                     {source === 'file' ? (
@@ -868,12 +867,12 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
             >
               {busy ? (
                 <>
-                  <Loader2 className="mr-1.5 size-4 animate-spin" strokeWidth={1.75} />
+                  <Loader2 className="mr-1.5 size-4 animate-spin" />
                   {source === 'url' ? '导入中' : '上传中'}
                 </>
               ) : (
                 <>
-                  <UploadIcon className="mr-1.5 size-4" strokeWidth={1.75} />
+                  <UploadIcon className="mr-1.5 size-4" />
                   {source === 'url' ? '导入入库' : '开始上传'}
                 </>
               )}
@@ -903,7 +902,7 @@ function FileChecklist({
   if (analyzing) {
     return (
       <div className="mb-4 flex items-center gap-2 rounded-md border border-border bg-card/50 px-3 py-2 text-xs text-muted-foreground">
-        <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
+        <Loader2 className="size-3.5 animate-spin" />
         正在解析文件清单...
       </div>
     );
@@ -926,8 +925,21 @@ function FileChecklist({
     <div className="mb-4 space-y-3 rounded-md border border-border bg-card/50 p-3">
       {/* 清单 */}
       <div>
-        <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-          文件清单({missingRequired.length === 0 ? '✅ 齐全' : `❌ 缺 ${missingRequired.length} 个必填`})
+        <p className="mb-1.5 text-xs font-semibold text-muted-foreground/70">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+            文件清单
+            {missingRequired.length === 0 ? (
+              <span className="inline-flex items-center gap-1 text-success">
+                <CheckCircle2 className="size-3.5 shrink-0" strokeWidth={2} />
+                齐全
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-danger">
+                <AlertCircle className="size-3.5 shrink-0" strokeWidth={2} />
+                缺 {missingRequired.length} 个必填
+              </span>
+            )}
+          </span>
         </p>
         <ul className="space-y-1">
           {SCRIPT_REQUIRED_FILES.map((r) => {
@@ -947,7 +959,7 @@ function FileChecklist({
                 key={r.filename}
                 className="flex items-start gap-2 text-[11.5px]"
               >
-                <Icon className={cn('mt-0.5 size-3.5 shrink-0', color)} strokeWidth={1.75} />
+                <Icon className={cn('mt-0.5 size-3.5 shrink-0', color)} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-1.5">
                     <code
@@ -962,11 +974,11 @@ function FileChecklist({
                     >
                       {r.filename}
                     </code>
-                    <span className="text-[10.5px] text-muted-foreground/80">
+                    <span className="text-xs text-muted-foreground/80">
                       {r.required ? '必填' : '可选'}
                     </span>
                   </div>
-                  <p className="text-[10.5px] text-muted-foreground/80">
+                  <p className="text-xs text-muted-foreground/80">
                     {r.hint}
                   </p>
                 </div>
@@ -975,7 +987,7 @@ function FileChecklist({
           })}
         </ul>
         {extraPyCount > 0 ? (
-          <p className="mt-2 text-[10.5px] text-muted-foreground">
+          <p className="mt-2 text-xs text-muted-foreground">
             另检测到 {extraPyCount} 个其他 .py 文件(模块拆分,无需操作)
           </p>
         ) : null}
@@ -983,7 +995,7 @@ function FileChecklist({
 
       {/* manifest 摘要 / yaml 错误 */}
       {manifestSummary ? (
-        <div className="rounded-md border border-success/20 bg-success/5 px-2.5 py-2 text-[11px]">
+        <div className="rounded-md border border-success/20 bg-success/5 px-2.5 py-2 text-xs">
           <p className="mb-1 font-semibold text-success">manifest.yaml 解析成功</p>
           <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-muted-foreground">
             <span>slug</span>
@@ -997,9 +1009,9 @@ function FileChecklist({
           </div>
         </div>
       ) : yamlError ? (
-        <div className="rounded-md border border-danger/30 bg-danger/10 px-2.5 py-2 text-[11px]">
+        <div className="rounded-md border border-danger/30 bg-danger/10 px-2.5 py-2 text-xs">
           <p className="mb-1 font-semibold text-danger">manifest.yaml 解析失败</p>
-          <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-[10.5px] text-muted-foreground">
+          <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-xs text-muted-foreground">
             {yamlError}
           </pre>
         </div>
@@ -1007,7 +1019,7 @@ function FileChecklist({
 
       {/* 必填提示 */}
       {missingRequired.length > 0 ? (
-        <div className="rounded-md border border-danger/30 bg-danger/10 px-2.5 py-2 text-[11px]">
+        <div className="rounded-md border border-danger/30 bg-danger/10 px-2.5 py-2 text-xs">
           <p className="font-semibold text-danger">
             缺 {missingRequired.length} 个必填文件,请先补齐再上传:
           </p>
@@ -1036,7 +1048,7 @@ function SuccessPanel({
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-3 rounded-lg border border-success/30 bg-success/10 p-3">
-        <CheckCircle2 className="size-6 shrink-0 text-success" strokeWidth={1.75} />
+        <CheckCircle2 className="size-6 shrink-0 text-success" />
         <div className="min-w-0">
           <p className="text-sm font-medium text-foreground">上传成功</p>
           <p className="truncate font-mono text-xs text-muted-foreground">
@@ -1046,18 +1058,18 @@ function SuccessPanel({
       </div>
 
       <div className="space-y-2">
-        <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground/70">
+        <p className="text-xs font-semibold text-muted-foreground/70">
           写入文件({result.files_written.length})
         </p>
-        <ul className="max-h-48 space-y-1 overflow-y-auto rounded-md border border-border bg-card/40 p-2 font-mono text-[11px]">
+        <ul className="max-h-48 space-y-1 overflow-y-auto rounded-md border border-border bg-card/40 p-2 font-mono text-xs">
           {result.files_written.map((p) => (
             <li key={p} className="flex items-center gap-1.5">
-              <CheckCircle2 className="size-3 shrink-0 text-success" strokeWidth={1.75} />
+              <CheckCircle2 className="size-3 shrink-0 text-success" />
               <span className="truncate text-foreground">{p}</span>
             </li>
           ))}
         </ul>
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           共 {formatBytes(result.total_bytes)}
         </p>
       </div>
@@ -1083,7 +1095,7 @@ function SuccessPanel({
             </span>
           </p>
           {result.dry_run.stderr_excerpt ? (
-            <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-background/50 p-2 font-mono text-[10px] text-muted-foreground">
+            <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-background/50 p-2 font-mono text-xs text-muted-foreground">
               {result.dry_run.stderr_excerpt}
             </pre>
           ) : null}
@@ -1159,7 +1171,7 @@ function ErrorPanel({
   return (
     <div className="space-y-4">
       <div className="flex items-start gap-3 rounded-lg border border-danger/30 bg-danger/10 p-3">
-        <AlertCircle className="mt-0.5 size-5 shrink-0 text-danger" strokeWidth={1.75} />
+        <AlertCircle className="mt-0.5 size-5 shrink-0 text-danger" />
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium text-foreground">上传失败</p>
           <p className="mt-0.5 text-xs text-muted-foreground">{message}</p>
@@ -1170,7 +1182,7 @@ function ErrorPanel({
       {dryRunFailure ? (
         <div className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs">
           <div className="flex items-start gap-2">
-            <BookOpen className="mt-0.5 size-4 shrink-0 text-warning" strokeWidth={1.75} />
+            <BookOpen className="mt-0.5 size-4 shrink-0 text-warning" />
             <div className="min-w-0 flex-1 space-y-2">
               <p className="font-semibold text-foreground">
                 最常见原因:<code className="font-mono">run()</code> 在 dry-run 时返了 success=False
@@ -1183,7 +1195,7 @@ function ErrorPanel({
               <p className="text-muted-foreground">
                 解决:在 <code className="font-mono">run()</code> 第一行加 dry-run 短路:
               </p>
-              <pre className="overflow-x-auto rounded border border-border bg-card/60 p-2 font-mono text-[10.5px] text-foreground">
+              <pre className="overflow-x-auto rounded border border-border bg-card/60 p-2 font-mono text-xs text-foreground">
 {`if context.run_id == 0 and context.instance_id == 0:
     return RunResult(success=True, message="dry-run OK")`}
               </pre>
@@ -1191,9 +1203,10 @@ function ErrorPanel({
                 <button
                   type="button"
                   onClick={onOpenGuide}
-                  className="text-[11px] font-medium text-primary hover:underline"
+                  className="text-xs font-medium text-primary hover:underline"
                 >
-                  📖 查看完整说明(脚本开发指南 → dry-run 短路)
+                  <BookOpen className="size-3.5 shrink-0" />
+              查看完整说明(脚本开发指南 · dry-run 短路)
                 </button>
               ) : null}
               {dryRunFailure.timed_out ? (
@@ -1209,10 +1222,10 @@ function ErrorPanel({
 
       {detailText ? (
         <div>
-          <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/70">
+          <p className="mb-1.5 text-xs font-semibold text-muted-foreground/70">
             {dryRunFailure ? '脚本 stderr' : '详细信息'}
           </p>
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-card/40 p-3 font-mono text-[10px] text-muted-foreground">
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-card/40 p-3 font-mono text-xs text-muted-foreground">
             {detailText}
           </pre>
         </div>

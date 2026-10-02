@@ -11,10 +11,11 @@
  *   ['scripts', 'detail', slug]          — 详情
  *
  * 注意:
- *   - 后端 schema.d.ts 还未由 `pnpm gen:api` 生成,本文件用 `apiClient.GET<any>` + 手写 TS 接口。
+ *   - 请求路径/参数由真实 OpenAPI schema 检查；视图 DTO 保留兼容字段。
  *   - 列表暂留 fallback 到 mock 的逻辑(5B agent 的设定),仅在后端 5xx/网络错误时启用。
  *     401 会照旧抛出 → middleware 跳 /login。
  */
+import { useMemo } from 'react';
 import {
   useMutation,
   useQuery,
@@ -25,10 +26,10 @@ import {
 import { toast } from 'sonner';
 
 import { apiClient } from '@/api/client';
-import { formatError, isUnauthorized } from '@/lib/error';
-import { mockScripts, type ScriptListItem } from '@/api/mocks/scripts.mocks';
+import { formatError } from '@/lib/error';
+import type { ScriptListItem } from '@/api/types/scripts';
 
-export type { ScriptListItem } from '@/api/mocks/scripts.mocks';
+export type { ScriptListItem } from '@/api/types/scripts';
 
 // ====================== 类型(详情 + 字段 schema,对齐 § 3.1 / § 3.2)======================
 
@@ -134,40 +135,23 @@ function unwrapList(raw: unknown): ScriptListItem[] {
   if (raw && typeof raw === 'object' && Array.isArray((raw as { items?: unknown[] }).items)) {
     return (raw as { items: ScriptListItem[] }).items;
   }
-  return [];
-}
-
-function buildListPath(filter: ScriptsFilter): string {
-  const search = new URLSearchParams();
-  if (filter.enabled !== undefined) search.set('enabled', String(filter.enabled));
-  if (filter.search && filter.search.trim()) search.set('q', filter.search.trim());
-  const qs = search.toString();
-  return qs ? `/api/v1/scripts?${qs}` : '/api/v1/scripts';
+  throw new Error('脚本列表响应格式不正确');
 }
 
 async function fetchScripts(filter: ScriptsFilter, signal?: AbortSignal): Promise<ScriptListItem[]> {
-  try {
-    const path = buildListPath(filter);
-    const { data, error, response } = await apiClient.GET(path as never, { signal } as never);
-    if (error) {
-      if (response && (response.status === 401 || response.status === 403)) throw error;
-      console.warn('[scripts] /api/v1/scripts 后端错误,使用 mock:', error);
-      return applyFilter(mockScripts, filter);
-    }
-    const items = unwrapList(data);
-    // 后端可能尚未根据 q 过滤(只支持 enabled),前端再叠一层兜底
-    return applyFilter(items, { search: filter.search });
-  } catch (err) {
-    if (isUnauthorized(err)) throw err;
-    console.warn('[scripts] /api/v1/scripts 异常,使用 mock:', err);
-    return applyFilter(mockScripts, filter);
+  const { data, error, response } = await apiClient.GET('/api/v1/scripts', {
+    params: { query: { enabled: filter.enabled, q: filter.search?.trim() || undefined, page_size: 200 } }, signal,
+  });
+  if (error || data == null) {
+    throw Object.assign(new Error(formatError(error)), { status: response?.status, detail: error });
   }
+  return applyFilter(unwrapList(data), { search: filter.search });
 }
 
 async function fetchScriptDetail(slug: string, signal?: AbortSignal): Promise<ScriptDetail> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/scripts/${slug}` as never,
-    { signal } as never,
+    '/api/v1/scripts/{slug}',
+    { params: { path: { slug: slug } }, signal, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -188,8 +172,8 @@ async function fetchScriptDetail(slug: string, signal?: AbortSignal): Promise<Sc
 
 async function postScanScripts(): Promise<ScanScriptsResponse> {
   const { data, error, response } = await apiClient.POST(
-    '/api/v1/scripts/scan' as never,
-    {} as never,
+    '/api/v1/scripts/scan',
+    {},
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -224,8 +208,8 @@ async function postScanScripts(): Promise<ScanScriptsResponse> {
 
 async function postEnableScript(slug: string): Promise<void> {
   const { error, response } = await apiClient.POST(
-    `/api/v1/scripts/${slug}/enable` as never,
-    {} as never,
+    '/api/v1/scripts/{slug}/enable',
+    { params: { path: { slug: slug } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -237,8 +221,8 @@ async function postEnableScript(slug: string): Promise<void> {
 
 async function postDisableScript(slug: string): Promise<void> {
   const { error, response } = await apiClient.POST(
-    `/api/v1/scripts/${slug}/disable` as never,
-    {} as never,
+    '/api/v1/scripts/{slug}/disable',
+    { params: { path: { slug: slug } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -250,8 +234,8 @@ async function postDisableScript(slug: string): Promise<void> {
 
 async function deleteScriptApi(slug: string): Promise<void> {
   const { error, response } = await apiClient.DELETE(
-    `/api/v1/scripts/${slug}?confirm=true` as never,
-    {} as never,
+    '/api/v1/scripts/{slug}',
+    { params: { path: { slug }, query: { confirm: true } } },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -281,8 +265,16 @@ export function useScripts(
     queryKey: scriptsQueryKeys.list(filter),
     queryFn: ({ signal }) => fetchScripts(filter, signal),
     staleTime: 30_000,
-    placeholderData: (prev) => prev ?? applyFilter(mockScripts, filter),
   });
+}
+
+/** slug → 名称/图标:执行记录、实例列表复用脚本列表缓存显示图标,不额外请求。 */
+export function useScriptLookup(): Map<string, Pick<ScriptListItem, 'name' | 'icon_svg'>> {
+  const { data } = useScripts();
+  return useMemo(
+    () => new Map((data ?? []).map((script) => [script.slug, { name: script.name, icon_svg: script.icon_svg }])),
+    [data],
+  );
 }
 
 /**

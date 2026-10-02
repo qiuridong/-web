@@ -11,7 +11,20 @@
  * - `scripts/coklw/main.py` / `scripts/jmcomic/main.py`(参考实现)
  */
 import type { ReactNode } from 'react';
-import { BookOpen, FileCode2, Package } from 'lucide-react';
+import {
+  AlertTriangle,
+  BookOpen,
+  FileCode2,
+  FileText,
+  FlaskConical,
+  Globe,
+  Inbox,
+  Library,
+  ListChecks,
+  Package,
+  ScanSearch,
+  SlidersHorizontal,
+} from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import {
@@ -36,7 +49,7 @@ export function ScriptDevGuideSheet({ open, onOpenChange }: Props) {
       >
         <SheetHeader className="shrink-0 border-b border-border px-6 pb-4 pt-6">
           <SheetTitle className="flex items-center gap-2">
-            <BookOpen className="size-5 text-primary" strokeWidth={1.75} />
+            <BookOpen className="size-5 text-primary" />
             脚本开发指南
           </SheetTitle>
           <SheetDescription>
@@ -46,7 +59,7 @@ export function ScriptDevGuideSheet({ open, onOpenChange }: Props) {
 
         <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5 text-sm leading-relaxed [scrollbar-gutter:stable]">
           {/* ============ 概览 ============ */}
-          <Section title="📦 一个脚本是什么" icon={<Package className="size-4" />}>
+          <Section title="一个脚本是什么" icon={<Package className="size-4 shrink-0 text-signal" />}>
             <p>
               一个"签到管家脚本"= 一个目录,根下含{' '}
               <Code>manifest.yaml</Code>(元数据 + 用户配置字段)+{' '}
@@ -62,16 +75,16 @@ export function ScriptDevGuideSheet({ open, onOpenChange }: Props) {
           </Section>
 
           {/* ============ 文件清单 ============ */}
-          <Section title="📋 必备 / 可选文件" icon={<FileCode2 className="size-4" />}>
+          <Section title="必备 / 可选文件" icon={<ListChecks className="size-4 shrink-0 text-signal" />}>
             <Table
               rows={[
-                ['manifest.yaml', '✅ 必填', '元数据 + fields(实例配置项)+ runtime'],
-                ['main.py', '✅ 必填', '实现 run(config, context) -> RunResult'],
-                ['requirements.txt', '⚪ 可选', 'Python 依赖,docker build 时 pip install'],
-                ['README.md', '⚪ 可选', '给真人看的使用文档'],
-                ['icon.svg', '⚪ 可选', '前端卡片图标,缺省用通用图标'],
+                ['manifest.yaml', '必填', '元数据 + fields(实例配置项)+ runtime'],
+                ['main.py', '必填', '实现 run(config, context) -> RunResult'],
+                ['requirements.txt', '可选', 'Python 依赖,docker build 时 pip install'],
+                ['README.md', '可选', '给真人看的使用文档'],
+                ['icon.svg', '可选', '前端卡片图标,缺省用通用图标'],
               ]}
-            />
+ />
             <Callout type="warn">
               不允许:任何二进制文件(.pyc / .so / .exe / 大图等)、上传体积 &gt; 1 MiB、单文件
               &gt; 256 KiB、文件总数 &gt; 200。详见安全策略。
@@ -79,7 +92,7 @@ export function ScriptDevGuideSheet({ open, onOpenChange }: Props) {
           </Section>
 
           {/* ============ main.py 协议 ============ */}
-          <Section title="🐍 main.py 协议">
+          <Section title="main.py 协议" icon={<FileCode2 className="size-4 shrink-0 text-signal" />}>
             <p>
               必须实现一个 <Code>run(config, context) -&gt; RunResult</Code> 函数,平台子进程会
               加载本文件并调用它。
@@ -112,7 +125,7 @@ def run(config: dict, context) -> RunResult:
           </Section>
 
           {/* ============ dry-run 短路(必读!踩坑最多) ============ */}
-          <Section title="🔍 dry-run 短路 · 上传前必读">
+          <Section title="dry-run 短路 · 上传前必读" icon={<ScanSearch className="size-4 shrink-0 text-signal" />}>
             <Callout type="warn">
               <strong>这是最常见的上传 422 失败原因。</strong>
               所有需要"用户配置项"才能跑的脚本(99% 签到都是)<strong>必须</strong>在{' '}
@@ -139,7 +152,7 @@ def run(config: dict, context) -> RunResult:
             <Pre>{`def run(config: dict, context) -> RunResult:
     logger = context.logger
 
-    # ⚠️ dry-run 短路 — 不要删!上传时平台用 0/0 跑一次验证脚本可加载
+    # dry-run 短路 — 不要删!上传时平台用 0/0 跑一次验证脚本可加载
     if context.run_id == 0 and context.instance_id == 0:
         logger.info("dry-run 模式:跳过字段校验")
         return RunResult(success=True, message="dry-run OK")
@@ -150,13 +163,13 @@ def run(config: dict, context) -> RunResult:
         return RunResult(success=False, message="缺少 username")
     # ... 签到逻辑 ...`}</Pre>
             <Callout type="info">
-              下载平台模板(添加脚本 → 📥 下载模板项目)的 <Code>main.py</Code>
+              下载平台模板(添加脚本 → 下载模板项目)的 <Code>main.py</Code>
               已经写好了这段,只要不删就 OK。
             </Callout>
           </Section>
 
           {/* ============ context 字段 ============ */}
-          <Section title="📥 context 字段">
+          <Section title="context 字段" icon={<Inbox className="size-4 shrink-0 text-signal" />}>
             <Table
               rows={[
                 ['context.logger', 'logging.Logger', '用它打日志,自动汇集到 runs.stdout/stderr'],
@@ -166,11 +179,11 @@ def run(config: dict, context) -> RunResult:
                 ['context.trigger_type', 'str', '"manual" / "scheduled" / "retry"'],
                 ['context.attempt', 'int', '第几次尝试(retry 时 ≥ 2)'],
               ]}
-            />
+ />
           </Section>
 
           {/* ============ 异常处理 ============ */}
-          <Section title="⚠️ 异常处理">
+          <Section title="异常处理" icon={<AlertTriangle className="size-4 shrink-0 text-signal" />}>
             <p>
               <strong>已知业务异常</strong> · catch 后返回{' '}
               <Code>RunResult(success=False, message=...)</Code> →平台标 <Code>failure</Code>:
@@ -189,14 +202,14 @@ except LoginFailedError as e:
           </Section>
 
           {/* ============ manifest.yaml 必填字段 ============ */}
-          <Section title="📄 manifest.yaml 必填字段">
+          <Section title="manifest.yaml 必填字段" icon={<FileText className="size-4 shrink-0 text-signal" />}>
             <Table
               rows={[
                 ['slug', 'string', '唯一标识,必须等于目录名,正则 [a-z][a-z0-9-]{0,40}'],
                 ['name', 'string', '显示名,长度 1-128(可中文)'],
                 ['version', 'string', 'SemVer,如 1.0.0 / 1.0.0-rc1'],
               ]}
-            />
+ />
             <p className="mt-3">推荐填:</p>
             <Table
               rows={[
@@ -207,11 +220,11 @@ except LoginFailedError as e:
                 ['default_timeout_sec', 'int', '默认超时,1-86400 秒'],
                 ['icon', 'string', '图标文件名,默认 "icon.svg"'],
               ]}
-            />
+ />
           </Section>
 
           {/* ============ field 类型 ============ */}
-          <Section title="🔧 字段类型(11 种)">
+          <Section title="字段类型(11 种)" icon={<SlidersHorizontal className="size-4 shrink-0 text-signal" />}>
             <p>
               每个 <Code>fields[*]</Code> 在"创建实例"表单里渲染对应控件,平台帮你做完整校验。
             </p>
@@ -219,7 +232,7 @@ except LoginFailedError as e:
               header={['type', '渲染', '特有属性']}
               rows={[
                 ['string', '单行 Input', 'min_length / max_length / pattern'],
-                ['secret', '密文 Input + 👁', '自动 Fernet 加密落库'],
+                ['secret', '密文 Input + 明文切换', '自动 Fernet 加密落库'],
                 ['integer', '数字 Input', 'min / max / step'],
                 ['boolean', 'Switch', '—'],
                 ['select', '下拉单选', 'options[].{value, label, description}'],
@@ -229,7 +242,7 @@ except LoginFailedError as e:
                 ['url', 'URL Input', 'schemes (如 [http, https])'],
                 ['json', 'JSON Editor', 'schema(JSON Schema 字符串)'],
               ]}
-            />
+ />
             <Callout type="info">
               所有字段还可以传:<Code>required</Code> / <Code>default</Code> /{' '}
               <Code>description</Code> / <Code>placeholder</Code> / <Code>group</Code>(分组显示)。
@@ -237,7 +250,7 @@ except LoginFailedError as e:
           </Section>
 
           {/* ============ 本地测试 ============ */}
-          <Section title="🧪 本地测试">
+          <Section title="本地测试" icon={<FlaskConical className="size-4 shrink-0 text-signal" />}>
             <p>模板的 main.py 末尾自带 <Code>if __name__ == "__main__":</Code> 测试块:</p>
             <Pre>{`cd my-script-template/
 python main.py`}</Pre>
@@ -253,7 +266,7 @@ python main.py`}</Pre>
           </Section>
 
           {/* ============ 部署节点要求 ============ */}
-          <Section title="🌐 部署节点要求">
+          <Section title="部署节点要求" icon={<Globe className="size-4 shrink-0 text-signal" />}>
             <p>
               脚本默认在 <strong>主面板节点</strong>(local)跑。如果需要特殊环境(Chrome /
               特殊 IP / 大内存),创建实例时选远程 agent 节点。
@@ -266,7 +279,7 @@ python main.py`}</Pre>
                 ['特定地区 IP 限制', 'IP 匹配的 agent 节点', '反爬 / 地区限制'],
                 ['大内存(> 1 GiB)', '配置足够的 agent 节点', '主面板默认 2 GiB 共享给其它服务'],
               ]}
-            />
+ />
             <Callout type="warn">
               Selenium 脚本必须在 Linux agent 节点 + root 权限 + 自动装 xvfb / Chrome /
               chromedriver。manifest description 里写清这些前置条件,避免用户绑错节点。
@@ -274,7 +287,7 @@ python main.py`}</Pre>
           </Section>
 
           {/* ============ 快速参考 ============ */}
-          <Section title="📚 完整示例参考">
+          <Section title="完整示例参考" icon={<Library className="size-4 shrink-0 text-signal" />}>
             <p>已上线的脚本可作参考(主面板源码 <Code>scripts/</Code>):</p>
             <ul className="ml-4 list-disc space-y-1.5">
               <li>
@@ -358,7 +371,7 @@ function Table({
     <div className="overflow-x-auto rounded-md border border-border">
       <table className="w-full text-xs">
         <thead>
-          <tr className="border-b border-border bg-muted/40 text-left text-[11px] uppercase tracking-wider text-muted-foreground">
+          <tr className="border-b border-border bg-surface-2 text-left text-xs text-muted-foreground">
             {defaultHeader.map((h) => (
               <th key={h} className="px-3 py-2 font-medium">
                 {h}

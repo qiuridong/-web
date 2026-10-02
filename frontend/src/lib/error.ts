@@ -22,7 +22,8 @@ function getStatus(err: unknown): number | undefined {
   const e = err as ApiErrorLike;
   if (typeof e.status === 'number') return e.status;
   if (typeof e.statusCode === 'number') return e.statusCode;
-  if (e.response && typeof e.response.status === 'number') return e.response.status;
+  if (e.response && typeof e.response.status === 'number')
+    return e.response.status;
   return undefined;
 }
 
@@ -31,7 +32,7 @@ function getStatus(err: unknown): number | undefined {
  */
 export function isUnauthorized(err: unknown): boolean {
   const s = getStatus(err);
-  return s === 401 || s === 403;
+  return s === 401;
 }
 
 /**
@@ -51,11 +52,37 @@ export function formatError(err: unknown): string {
   if (typeof err === 'string') return err;
   if (err instanceof Error) return err.message || err.name || '未知错误';
   if (typeof err === 'object') {
+    // FastAPI's shared handler returns { error: { code, message, details } }.
+    // Do not discard that message behind a generic "unknown error".
+    if (
+      'error' in err &&
+      err.error &&
+      typeof err.error === 'object' &&
+      'message' in err.error &&
+      typeof err.error.message === 'string'
+    ) {
+      return err.error.message;
+    }
     const e = err as ApiErrorLike;
     if (e.detail) {
       if (typeof e.detail === 'string') return e.detail;
-      if (typeof e.detail === 'object' && 'message' in e.detail && typeof e.detail.message === 'string') {
+      if (
+        typeof e.detail === 'object' &&
+        'message' in e.detail &&
+        typeof e.detail.message === 'string'
+      ) {
         return e.detail.message;
+      }
+      if (
+        typeof e.detail === 'object' &&
+        e.detail &&
+        'error' in e.detail &&
+        e.detail.error &&
+        typeof e.detail.error === 'object' &&
+        'message' in e.detail.error &&
+        typeof e.detail.error.message === 'string'
+      ) {
+        return e.detail.error.message;
       }
     }
     if (typeof e.message === 'string') return e.message;

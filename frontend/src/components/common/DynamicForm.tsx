@@ -25,6 +25,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z, ZodIssueCode, type ZodSchema, type ZodTypeAny } from 'zod';
 import {
   AlertCircle,
+  Check,
   ChevronDown,
   HelpCircle,
   Loader2,
@@ -339,7 +340,7 @@ function MultiSelectCombobox({
               })
             )}
           </div>
-          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.75} />
+          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
         </Button>
       </PopoverTrigger>
       <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
@@ -359,12 +360,12 @@ function MultiSelectCombobox({
                   >
                     <span
                       className={cn(
-                        'mr-2 inline-flex size-4 items-center justify-center rounded border border-border text-[10px]',
+                        'mr-2 inline-flex size-4 items-center justify-center rounded border border-border',
                         checked && 'border-primary bg-primary text-primary-foreground',
                       )}
                       aria-hidden
                     >
-                      {checked ? '✓' : ''}
+                      {checked ? <Check className="size-3" strokeWidth={3} /> : null}
                     </span>
                     <div className="flex flex-col">
                       <span>{opt.label}</span>
@@ -419,7 +420,7 @@ function FieldRenderer({ field, control, isSecretSet, mode, onSecretTouch }: Fie
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <button type="button" className="text-muted-foreground/70 hover:text-foreground">
-                        <HelpCircle className="size-3.5" strokeWidth={1.75} />
+                        <HelpCircle className="size-3.5" />
                       </button>
                     </TooltipTrigger>
                     <TooltipContent side="top" className="max-w-xs whitespace-pre-line">
@@ -439,21 +440,21 @@ function FieldRenderer({ field, control, isSecretSet, mode, onSecretTouch }: Fie
               isSecretSet={isSecretSet}
               mode={mode}
               onSecretTouch={onSecretTouch}
-            />
+ />
 
             {error ? (
               <p
                 className="flex items-center gap-1 text-xs text-danger"
                 role="alert"
               >
-                <AlertCircle className="size-3" strokeWidth={1.75} />
+                <AlertCircle className="size-3" />
                 {error}
               </p>
             ) : null}
           </div>
         );
       }}
-    />
+ />
   );
 }
 
@@ -490,7 +491,7 @@ function FieldControl({
           onBlur={onBlur}
           placeholder={field.placeholder}
           className="h-10"
-        />
+ />
       );
     case 'secret':
       return (
@@ -503,7 +504,7 @@ function FieldControl({
           mode={mode}
           placeholder={field.placeholder}
           onTouched={onSecretTouch}
-        />
+ />
       );
     case 'integer': {
       const numValue = value === '' || value === undefined ? '' : String(value);
@@ -519,7 +520,7 @@ function FieldControl({
               step={field.step ?? 1}
               onValueChange={(arr) => onChange(arr[0])}
               className="my-3"
-            />
+ />
           ) : null}
           <Input
             id={id}
@@ -533,7 +534,7 @@ function FieldControl({
             max={field.max}
             step={field.step ?? 1}
             className={cn('h-10 tabular-nums', showSlider && 'w-24 text-right')}
-          />
+ />
         </div>
       );
     }
@@ -544,7 +545,7 @@ function FieldControl({
             id={id}
             checked={!!value}
             onCheckedChange={(b) => onChange(b)}
-          />
+ />
           <span className="text-xs text-muted-foreground">
             {value ? '已开启' : '已关闭'}
           </span>
@@ -580,7 +581,7 @@ function FieldControl({
           value={(value as string[]) ?? []}
           onChange={(v) => onChange(v)}
           placeholder={field.placeholder ?? '请选择(多选)'}
-        />
+ />
       );
     case 'multiline':
       return (
@@ -591,7 +592,7 @@ function FieldControl({
           onChange={(e) => onChange(e.target.value)}
           onBlur={onBlur}
           placeholder={field.placeholder}
-        />
+ />
       );
     case 'cron':
       return (
@@ -601,7 +602,7 @@ function FieldControl({
           onChange={(v) => onChange(v)}
           onBlur={onBlur}
           placeholder={field.placeholder ?? '例如 0 9 * * *'}
-        />
+ />
       );
     case 'json':
       return (
@@ -614,7 +615,7 @@ function FieldControl({
           placeholder={field.placeholder ?? '{ "key": "value" }'}
           className="font-mono text-xs"
           spellCheck={false}
-        />
+ />
       );
     default:
       return (
@@ -624,7 +625,7 @@ function FieldControl({
           onChange={(e) => onChange(e.target.value)}
           onBlur={onBlur}
           className="h-10"
-        />
+ />
       );
   }
 }
@@ -645,7 +646,7 @@ function FieldTypeTag({ type }: { type: ScriptFieldType }) {
   const color = colorMap[type];
   return (
     <span
-      className="inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none"
+      className="inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 font-mono text-xs font-medium leading-none"
       style={{
         borderColor: `color-mix(in oklch, var(--${color}) 30%, transparent)`,
         background: `color-mix(in oklch, var(--${color}) 12%, transparent)`,
@@ -754,13 +755,13 @@ export function DynamicForm({
           onSecretTouch={(key) =>
             setTouchedSecrets((prev) => (prev[key] ? prev : { ...prev, [key]: true }))
           }
-        />
+ />
       ))}
 
       <div className="sticky bottom-0 -mx-6 flex flex-row-reverse items-center gap-2 border-t border-border bg-background/95 px-6 py-4 backdrop-blur">
         <Button type="submit" disabled={submitting}>
           {submitting ? (
-            <Loader2 className="mr-1.5 size-4 animate-spin" strokeWidth={1.75} />
+            <Loader2 className="mr-1.5 size-4 animate-spin" />
           ) : null}
           {submitLabel}
         </Button>
@@ -798,8 +799,7 @@ function FormGroup({ name, fields, control, secretsSet, mode, onSecretTouch }: F
               'size-4 text-muted-foreground transition-transform',
               !open && '-rotate-90',
             )}
-            strokeWidth={1.75}
-          />
+ />
         </button>
       </CollapsibleTrigger>
       <CollapsibleContent className="space-y-5">
@@ -811,7 +811,7 @@ function FormGroup({ name, fields, control, secretsSet, mode, onSecretTouch }: F
             isSecretSet={!!secretsSet[f.key]}
             mode={mode}
             onSecretTouch={f.type === 'secret' ? () => onSecretTouch?.(f.key) : undefined}
-          />
+ />
         ))}
       </CollapsibleContent>
     </Collapsible>

@@ -18,6 +18,10 @@
  */
 import { useCallback, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { createQuerySerializer } from 'openapi-fetch';
+import type { paths } from '@/api/schema';
+
+type UploadQuery = NonNullable<paths['/api/v1/scripts/upload']['post']['parameters']['query']>;
 
 export interface UploadOptions {
   /** 留空则后端用 manifest.yaml 里的 slug */
@@ -91,6 +95,9 @@ function extractErrorMessage(payload: unknown, status: number): string {
     return `HTTP ${status}`;
   }
   const p = payload as Record<string, unknown>;
+  if (p.error && typeof p.error === 'object' && 'message' in p.error && typeof p.error.message === 'string') {
+    return p.error.message;
+  }
   if (typeof p.detail === 'string') return p.detail;
   if (Array.isArray(p.detail)) {
     const first = p.detail[0] as { msg?: string; loc?: unknown[] } | undefined;
@@ -137,17 +144,14 @@ export function useScriptUpload(): UseScriptUploadReturn {
           ? Array.from(files)
           : [files];
 
-      // 构造 query string
-      const qs = new URLSearchParams();
-      if (opts.slug) qs.set('slug', opts.slug);
-      if (opts.force) qs.set('force', 'true');
-      // 默认开 dry_run
-      qs.set('dry_run', String(opts.dry_run ?? true));
-      // MVP-2:推送同步到指定节点(逗号分隔)
-      if (opts.sync_to_nodes && opts.sync_to_nodes.length > 0) {
-        qs.set('sync_to_nodes', opts.sync_to_nodes.join(','));
-      }
-      const url = `/api/v1/scripts/upload?${qs.toString()}`;
+      // Keep XHR progress while checking query names/types against the real API.
+      const query: UploadQuery = {
+        slug: opts.slug,
+        force: opts.force,
+        dry_run: opts.dry_run ?? true,
+        sync_to_nodes: opts.sync_to_nodes?.length ? opts.sync_to_nodes.join(',') : undefined,
+      };
+      const url = `${import.meta.env.VITE_API_BASE ?? ''}/api/v1/scripts/upload?${createQuerySerializer()(query)}`;
 
       return new Promise<UploadResponse>((resolve, reject) => {
         setProgress(0);

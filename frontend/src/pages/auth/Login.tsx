@@ -1,38 +1,22 @@
-/**
- * /login — 玻璃拟态登录页
- *
- * 设计契约:`进度/设计/前端UI设计.md` § 3.1(登录页 wireframe + 美化要点)。
- *
- * 视觉关键:
- *   - 卡片宽 400px、rounded-2xl、p-8、`.glass` 玻璃拟态(70% 白 / 60% 深底 + 20px blur)
- *   - 标题 text-2xl font-semibold tracking-tight
- *   - input h-10 rounded-md
- *   - 提交按钮 w-full h-10 主色 + loading 时 Loader2 旋转
- *   - 30 天免登录 checkbox(占位,后端字段 'remember_me' 暂未实现,UI 先建好)
- *
- * 行为:
- *   - react-hook-form + zod
- *   - 提交调 useLogin → 成功 navigate(from ?? '/dashboard')
- *   - 失败:sonner toast + 表单底部 Alert
- *   - URL ?from=/some/path 用于登录后回跳
- *
- * 关于自动检测 setup:暂时本页不主动检测 setup-status 跳 /setup,
- * 由 PublicLayout 的 loader(批次后续接入)或 router 守卫处理;现阶段两个页面互相独立。
- */
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { Loader2, AlertCircle, LogIn } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  LockKeyhole,
+  UserRound,
+} from 'lucide-react';
 import { toast } from 'sonner';
-
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import {
   Form,
   FormControl,
@@ -44,197 +28,144 @@ import {
 import { useLogin, useSetupStatus, meToAuthUser } from '@/api/hooks/auth';
 import { useAuthStore } from '@/stores/auth.store';
 import { formatError } from '@/lib/error';
-import { cn } from '@/lib/utils';
+import { greetingFor } from '@/lib/format';
 
 const loginSchema = z.object({
-  username: z
-    .string()
-    .min(1, { message: '请输入用户名' })
-    .max(64, { message: '用户名过长' }),
-  password: z
-    .string()
-    .min(1, { message: '请输入密码' })
-    .max(256, { message: '密码过长' }),
-  rememberMe: z.boolean().default(false).optional(),
+  username: z.string().min(1, '请输入用户名').max(64, '用户名过长'),
+  password: z.string().min(1, '请输入密码').max(256, '密码过长'),
 });
-
 type LoginForm = z.infer<typeof loginSchema>;
 
 export function LoginPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const [formError, setFormError] = useState<string | null>(null);
-
-  // 静默检测:首屏若未初始化 → 跳 /setup
-  const { data: setupStatus } = useSetupStatus();
-  useEffect(() => {
-    if (setupStatus?.needs_setup) {
-      navigate('/setup', { replace: true });
-    }
-  }, [setupStatus, navigate]);
-
-  const { mutateAsync: login, isPending } = useLogin();
+  const [visible, setVisible] = useState(false);
+  const setup = useSetupStatus();
+  const login = useLogin();
   const setUser = useAuthStore((s) => s.setUser);
-
+  useEffect(() => {
+    if (setup.data?.needs_setup) navigate('/setup', { replace: true });
+  }, [setup.data, navigate]);
   const form = useForm<LoginForm>({
     resolver: zodResolver(loginSchema),
-    defaultValues: {
-      username: '',
-      password: '',
-      rememberMe: false,
-    },
+    defaultValues: { username: '', password: '' },
   });
-
-  async function onSubmit(values: LoginForm) {
+  const submit = async (values: LoginForm) => {
     setFormError(null);
     try {
-      const res = await login({
-        username: values.username,
-        password: values.password,
-      });
-      setUser(meToAuthUser(res.user));
-      toast.success(`欢迎回来,${res.user.display_name || res.user.username}`);
+      const response = await login.mutateAsync(values);
+      setUser(meToAuthUser(response.user));
+      toast.success('欢迎回来');
       const from = params.get('from') || '/dashboard';
-      navigate(from, { replace: true });
-    } catch (err) {
-      const msg = formatError(err);
-      setFormError(msg);
-      // mutation onError 已全局 toast,这里不再重复 toast
+      navigate(
+        from.startsWith('/') && !from.startsWith('//') && !from.includes('\\')
+          ? from
+          : '/dashboard',
+        { replace: true },
+      );
+    } catch (error) {
+      setFormError(formatError(error));
     }
-  }
-
+  };
   return (
-    <Card
-      className={cn(
-        'glass relative w-[400px] max-w-[calc(100vw-2rem)] rounded-2xl border-border/60',
-        'shadow-xl',
-      )}
-    >
-      <CardHeader className="space-y-3 pb-4 pt-8 text-center">
-        <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-md">
-          <span className="text-xl font-bold tracking-tight">签</span>
-        </div>
-        <div className="space-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            欢迎回来
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            登录到 <span className="font-medium text-foreground">签到管家</span>
-          </p>
-        </div>
-      </CardHeader>
-
-      <CardContent className="px-8 pb-8 pt-2">
+    <section className="auth-card">
+      <div className="mb-8">
+        <p className="eyebrow">{greetingFor(new Date().getHours())}</p>
+        <h1 className="mt-2 text-[28px] font-bold leading-tight">登录签到管家</h1>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">
+          使用管理员账户进入工作台，查看今天的签到进展。
+        </p>
+      </div>
+      <div className="rounded-3xl border border-border bg-card p-6 shadow-lg sm:p-7">
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-5">
+          <form onSubmit={form.handleSubmit(submit)} className="space-y-5">
             <FormField
               control={form.control}
               name="username"
               render={({ field }) => (
                 <FormItem>
-                  <FormLabel className="text-sm font-medium">
-                    用户名
-                  </FormLabel>
-                  <FormControl>
-                    <Input
-                      autoComplete="username"
-                      autoFocus
-                      placeholder="管理员账号"
-                      className="h-10"
-                      disabled={isPending}
-                      {...field}
-                    />
-                  </FormControl>
+                  <FormLabel>用户名</FormLabel>
+                  <div className="relative">
+                    <UserRound className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+                    <FormControl>
+                      <Input
+                        {...field}
+                        autoComplete="username"
+                        autoFocus
+                        placeholder="输入用户名"
+                        disabled={login.isPending}
+                        className="h-11 pl-10"
+                      />
+                    </FormControl>
+                  </div>
                   <FormMessage />
                 </FormItem>
               )}
             />
-
             <FormField
               control={form.control}
               name="password"
               render={({ field }) => (
                 <FormItem>
-                  <FormLabel className="text-sm font-medium">密码</FormLabel>
-                  <FormControl>
-                    <Input
-                      type="password"
-                      autoComplete="current-password"
-                      placeholder="••••••••"
-                      className="h-10"
-                      disabled={isPending}
-                      {...field}
-                    />
-                  </FormControl>
+                  <FormLabel>密码</FormLabel>
+                  <div className="relative">
+                    <KeyRound className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+                    <FormControl>
+                      <Input
+                        {...field}
+                        type={visible ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        placeholder="输入密码"
+                        disabled={login.isPending}
+                        className="h-11 px-10"
+                      />
+                    </FormControl>
+                    <button
+                      type="button"
+                      onClick={() => setVisible((v) => !v)}
+                      aria-label={visible ? '隐藏密码' : '显示密码'}
+                      aria-pressed={visible}
+                      className="absolute right-1 top-1/2 grid size-9 -translate-y-1/2 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    >
+                      {visible ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
                   <FormMessage />
                 </FormItem>
               )}
             />
-
-            <FormField
-              control={form.control}
-              name="rememberMe"
-              render={({ field }) => (
-                <FormItem className="flex flex-row items-center gap-2 space-y-0">
-                  <FormControl>
-                    <Checkbox
-                      checked={field.value}
-                      onCheckedChange={field.onChange}
-                      disabled={isPending}
-                      id="rememberMe"
-                    />
-                  </FormControl>
-                  <Label
-                    htmlFor="rememberMe"
-                    className="cursor-pointer text-xs font-normal text-muted-foreground"
-                  >
-                    30 天内自动登录
-                  </Label>
-                </FormItem>
-              )}
-            />
-
-            {formError ? (
-              <Alert variant="destructive" className="py-3">
-                <AlertCircle size={14} strokeWidth={1.75} />
-                <AlertDescription className="text-xs">
-                  {formError}
-                </AlertDescription>
+            {formError && (
+              <Alert variant="destructive">
+                <AlertCircle size={16} />
+                <AlertDescription>{formError}</AlertDescription>
               </Alert>
-            ) : null}
-
-            <Button
-              type="submit"
-              disabled={isPending}
-              className="h-10 w-full gap-2"
-            >
-              {isPending ? (
-                <>
-                  <Loader2 size={16} strokeWidth={1.75} className="animate-spin" />
-                  <span>登录中…</span>
-                </>
-              ) : (
-                <>
-                  <LogIn size={16} strokeWidth={1.75} />
-                  <span>登 录</span>
-                </>
-              )}
+            )}
+            {setup.isError && (
+              <p role="status" className="text-xs text-warning">
+                暂时未能获取初始化状态，你仍可尝试登录。
+              </p>
+            )}
+            <Button type="submit" size="lg" disabled={login.isPending} className="w-full">
+              {login.isPending ? (
+                <Loader2 className="animate-spin" />
+              ) : null}
+              <span>{login.isPending ? '正在登录' : '进入工作台'}</span>
+              {login.isPending ? null : <ArrowRight />}
             </Button>
           </form>
         </Form>
-
-        <div className="mt-6 flex items-center justify-between text-xs text-muted-foreground">
-          <span className="tabular-nums">v0.1.0</span>
-          <Link
-            to="/setup"
-            className="rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
-          >
-            首次安装?
-          </Link>
-        </div>
-      </CardContent>
-    </Card>
+      </div>
+      <div className="mt-6 flex items-center justify-between text-xs text-muted-foreground">
+        <span className="flex items-center gap-1.5">
+          <LockKeyhole size={13} aria-hidden />
+          加密配置 · 服务端会话
+        </span>
+        <Link to="/setup" className="font-medium text-primary hover:underline">
+          首次安装
+        </Link>
+      </div>
+    </section>
   );
 }
-
 export default LoginPage;

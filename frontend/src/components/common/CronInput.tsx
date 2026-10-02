@@ -158,7 +158,7 @@ export const CronInput = forwardRef<HTMLInputElement, CronInputProps>(function C
           autoComplete="off"
           spellCheck={false}
           className="h-10 font-mono text-sm tabular-nums"
-        />
+ />
         <Popover>
           <PopoverTrigger asChild>
             <Button
@@ -168,13 +168,13 @@ export const CronInput = forwardRef<HTMLInputElement, CronInputProps>(function C
               className="h-10 shrink-0 gap-1.5"
               disabled={disabled}
             >
-              <CalendarClock className="size-3.5" strokeWidth={1.75} />
+              <CalendarClock className="size-3.5" />
               <span>预设</span>
-              <ChevronDown className="size-3" strokeWidth={1.75} />
+              <ChevronDown className="size-3" />
             </Button>
           </PopoverTrigger>
           <PopoverContent align="end" className="w-64 p-2">
-            <div className="mb-1 px-1.5 text-[11px] uppercase tracking-wider text-muted-foreground/70">
+            <div className="mb-1 px-1.5 text-xs text-muted-foreground/70">
               常用 cron
             </div>
             <ul className="flex flex-col">
@@ -186,7 +186,7 @@ export const CronInput = forwardRef<HTMLInputElement, CronInputProps>(function C
                     className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
                   >
                     <span>{p.label}</span>
-                    <code className="font-mono text-[11px] text-muted-foreground">
+                    <code className="font-mono text-xs text-muted-foreground">
                       {p.expr}
                     </code>
                   </button>

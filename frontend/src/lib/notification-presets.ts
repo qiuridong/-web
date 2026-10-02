@@ -148,16 +148,16 @@ export const TEMPLATE_PRESETS: TemplatePreset[] = [
     label: '简洁版(短消息渠道)',
     content: `[{{ event | upper }}] {{ script.name }} · {{ instance.name }}
 ---
-🕐 {{ run.finished_at | local_time }}
-⏱  {{ run.duration_ms | human_duration }}
-📝 {{ run.result_message or '(无消息)' }}`,
+ {{ run.finished_at | local_time }}
+  {{ run.duration_ms | human_duration }}
+ {{ run.result_message or '(无消息)' }}`,
     description:
       '1 行标题 + 3 行正文,适合 Telegram / QQ 邮箱主题等显示空间有限的场景。',
   },
   {
     id: 'diagnostic',
     label: '完整诊断版(失败排查推荐)',
-    content: `❌ [{{ event | upper }}] {{ script.name }} / {{ instance.name }}
+    content: ` [{{ event | upper }}] {{ script.name }} / {{ instance.name }}
 ---
 脚本: {{ script.name }} v{{ script.version }}
 实例: {{ instance.name }}{% if instance.cron_expr %} ({{ instance.cron_expr }}){% endif %}
@@ -203,7 +203,7 @@ export const TEMPLATE_PRESETS: TemplatePreset[] = [
   {
     id: 'success-brief',
     label: '成功简报(每日 OK 推送)',
-    content: `✅ {{ script.name }} · {{ instance.name }} OK
+    content: ` {{ script.name }} · {{ instance.name }} OK
 ---
 {{ run.finished_at | local_time }} 完成,耗时 {{ run.duration_ms | human_duration }}
 {% if run.result_message %}{{ run.result_message }}{% endif %}`,
@@ -211,14 +211,28 @@ export const TEMPLATE_PRESETS: TemplatePreset[] = [
   },
   {
     id: 'node-offline',
-    label: '🔌 节点掉线告警(配合「节点掉线」事件)',
-    content: `⚠️ 节点掉线: {{ node.name or node.slug }}
+    label: ' 节点掉线告警(配合「节点掉线」事件)',
+    content: ` 节点掉线: {{ node.name or node.slug }}
 ---
 节点 **{{ node.name or node.slug }}** (\`{{ node.slug }}\`) 已离线。
 最后心跳: {{ node.last_seen_at | local_time }}
 请检查该 VPS 上 signin-agent 是否在运行。`,
     description:
       '仅用于「节点掉线」事件(作用域固定全局)。可用字段:node.slug / node.name / node.last_seen_at / node.version。留空也行,系统有内置默认模板。',
+  },
+  {
+    id: 'relay-activated',
+    label: ' 实例接力告警(配合「实例接力已启动」事件)',
+    content: ` 已接力: {{ relay.standby_name }} 接替 {{ relay.primary_name }}
+---
+脚本 **{{ script.name }}** (\`{{ script.slug }}\`) 已启用接力。
+
+- 主实例: **{{ relay.primary_name }}**(节点 \`{{ relay.primary_node_slug }}\` 不可用)
+- 备用实例: **{{ relay.standby_name }}**(节点 \`{{ relay.standby_node_slug }}\` 代班中)
+
+备用实例将按自己的 cron 继续执行,主节点恢复后自动交还。`,
+    description:
+      '仅用于「实例接力已启动」事件(作用域固定全局)。可用字段见下方 relay.* 组。留空也行,系统有内置默认模板。',
   },
 ];
 
@@ -235,7 +249,10 @@ export const TEMPLATE_FIELD_GROUPS: FieldGroup[] = [
   {
     label: '事件',
     fields: [
-      { name: '{{ event }}', note: 'success / failure / error / timeout / any / node_offline' },
+      {
+        name: '{{ event }}',
+        note: 'success / failure / error / timeout / any / node_offline / relay_activated',
+      },
     ],
   },
   {
@@ -283,6 +300,17 @@ export const TEMPLATE_FIELD_GROUPS: FieldGroup[] = [
       { name: '{{ node.name }}', note: '节点显示名' },
       { name: '{{ node.last_seen_at }}', note: '最后心跳 ISO,搭配 local_time' },
       { name: '{{ node.version }}', note: 'agent 版本' },
+    ],
+  },
+  {
+    label: '接力(relay — 仅「实例接力已启动」事件)',
+    fields: [
+      { name: '{{ relay.primary_name }}', note: '主实例名(它的节点掉线了)' },
+      { name: '{{ relay.primary_node_slug }}', note: '主实例所在节点 slug' },
+      { name: '{{ relay.standby_name }}', note: '备用实例名(正在代班)' },
+      { name: '{{ relay.standby_node_slug }}', note: '备用实例所在节点 slug' },
+      { name: '{{ relay.standby_cron }}', note: '备用实例的 cron' },
+      { name: '{{ relay.active_since }}', note: '代班开始 ISO,搭配 local_time' },
     ],
   },
   {

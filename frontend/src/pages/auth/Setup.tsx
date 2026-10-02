@@ -1,10 +1,9 @@
 /**
  * /setup — 首次安装向导
  *
- * 设计契约:`进度/设计/前端UI设计.md` § 3.2(初始化页)。
- *
- * 视觉:与登录卡同款 glass,稍宽 480px。
- * 关键警示:醒目的 <Alert variant="warning"> 提示主密钥已生成,完成后立即去备份。
+ * 视觉:与登录页一致的表单卡片(Aurora)。
+ * 只有明确确认 needs_setup=true 后才允许创建管理员。
+ * 关键提示:数据库备份不包含主密钥,需按实际部署配置另行备份。
  * 字段:username / password / display_name(可选) / "我已了解" checkbox(必勾才能提交)。
  *
  * 行为:
@@ -20,8 +19,8 @@ import {
   Loader2,
   AlertCircle,
   KeyRound,
-  ShieldAlert,
   CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -30,7 +29,6 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import {
   Form,
   FormControl,
@@ -100,9 +98,15 @@ export function SetupPage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   // 已经初始化过 → 不该在 setup 页;静默跳 /login
-  const { data: setupStatus, isLoading: statusLoading } = useSetupStatus();
+  const {
+    data: setupStatus,
+    isLoading: statusLoading,
+    isError: statusError,
+    isFetching: statusFetching,
+    refetch: retryStatus,
+  } = useSetupStatus();
   useEffect(() => {
-    if (setupStatus && !setupStatus.needs_setup) {
+    if (setupStatus?.needs_setup === false) {
       navigate('/login', { replace: true });
     }
   }, [setupStatus, navigate]);
@@ -123,8 +127,10 @@ export function SetupPage() {
 
   const pwValue = form.watch('password');
   const strength = gradePassword(pwValue);
+  const canSetup = setupStatus?.needs_setup === true && !statusError && !statusFetching;
 
   async function onSubmit(values: SetupForm) {
+    if (!canSetup || isPending) return;
     setFormError(null);
     try {
       const res = await setup({
@@ -143,56 +149,71 @@ export function SetupPage() {
     }
   }
 
-  // 还在拿 setup-status,占位骨架(避免短闪)
-  if (statusLoading) {
+  // 初始化状态未确认时不展示可提交表单,避免请求失败后误开放创建。
+  if (statusLoading || setupStatus?.needs_setup === false) {
     return (
-      <Card className="glass w-[480px] max-w-[calc(100vw-2rem)] rounded-2xl border-border/60 shadow-xl">
-        <CardContent className="flex items-center justify-center py-20 text-sm text-muted-foreground">
-          <Loader2 size={16} className="mr-2 animate-spin" strokeWidth={1.75} />
-          检测初始化状态…
-        </CardContent>
-      </Card>
+      <section className="auth-card min-w-0" aria-busy="true">
+        <p className="eyebrow">首次安装</p>
+        <h1 className="mt-2 text-[28px] font-bold leading-tight">准备工作台</h1>
+        <p role="status" className="mt-6 flex items-center gap-2 rounded-2xl border border-border bg-card p-5 text-sm text-muted-foreground shadow-sm">
+          <Loader2 size={16} className="shrink-0 animate-spin" strokeWidth={1.75} />
+          {statusLoading ? '正在检测初始化状态…' : '已完成初始化，正在前往登录…'}
+        </p>
+      </section>
+    );
+  }
+
+  if (statusError || setupStatus?.needs_setup !== true) {
+    return (
+      <section className="auth-card min-w-0">
+        <p className="eyebrow">首次安装</p>
+        <h1 className="mt-2 text-[28px] font-bold leading-tight">暂时无法确认初始化状态</h1>
+        <Alert variant="destructive" className="mt-6">
+          <AlertCircle size={16} />
+          <AlertDescription className="leading-6">
+            尚未确认是否需要创建管理员。请检查服务连接后重试，现有账户和配置不会被更改。
+          </AlertDescription>
+        </Alert>
+        <Button
+          type="button"
+          disabled={statusFetching}
+          onClick={() => { void retryStatus(); }}
+          size="lg"
+          className="mt-6 w-full"
+        >
+          {statusFetching ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+          <span>{statusFetching ? '正在重新检测' : '重新检测状态'}</span>
+        </Button>
+        <Link to="/login" className="mt-6 inline-flex text-sm font-medium text-primary hover:underline">
+          已有账户？前往登录
+        </Link>
+      </section>
     );
   }
 
   return (
-    <Card
-      className={cn(
-        'glass relative w-[480px] max-w-[calc(100vw-2rem)] rounded-2xl border-border/60',
-        'shadow-xl',
-      )}
-    >
-      <CardHeader className="space-y-3 pb-4 pt-8 text-center">
-        <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-md">
-          <KeyRound size={22} strokeWidth={1.75} />
-        </div>
-        <div className="space-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            创建管理员账户
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            首次安装 ·
-            <span className="ml-1 font-medium text-foreground">签到管家</span>
-          </p>
-        </div>
-      </CardHeader>
+    <section className="auth-card min-w-0">
+      <header className="mb-6">
+        <p className="eyebrow">首次安装</p>
+        <h1 className="mt-2 text-[28px] font-bold leading-tight">创建管理员账户</h1>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">
+          为签到管家设置第一个账户，创建完成后将自动登录并进入工作台。
+        </p>
+      </header>
 
-      <CardContent className="px-8 pb-8 pt-2">
+      <div className="rounded-3xl border border-border bg-card p-6 shadow-lg sm:p-7">
         <Alert
-          className={cn(
-            'mb-5 border-warning/40 bg-warning/8 text-warning-foreground',
-            'dark:bg-warning/8',
-          )}
+          role="note"
+          className="mb-6 border-warning/30 bg-warning/8 [&>svg]:text-warning"
         >
-          <ShieldAlert size={14} strokeWidth={1.75} className="text-warning" />
-          <AlertTitle className="text-sm font-semibold text-foreground">
-            主密钥已生成
+          <KeyRound size={16} strokeWidth={1.75} />
+          <AlertTitle className="text-sm font-semibold leading-5 text-foreground">
+            妥善保管加密主密钥
           </AlertTitle>
-          <AlertDescription className="text-xs text-muted-foreground">
-            后端已在 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">data/encryption.key</code> 写入唯一加密主密钥。
-            创建账户后,请立即前往
-            <span className="mx-1 font-medium text-foreground">设置 → 备份</span>
-            导出并离线保存,**密钥丢失即所有加密配置不可恢复**。
+          <AlertDescription className="text-xs leading-6 text-muted-foreground">
+            主密钥用于解密保存的凭据。请按实际部署配置找到密钥文件，单独备份并离线保管。
+            <strong className="font-medium text-foreground">设置中的数据库备份默认不包含主密钥。</strong>
+            缺少原主密钥，备份中的加密配置也无法解密。
           </AlertDescription>
         </Alert>
 
@@ -211,7 +232,7 @@ export function SetupPage() {
                       autoComplete="username"
                       autoFocus
                       placeholder="admin"
-                      className="h-10"
+                      className="h-11"
                       disabled={isPending}
                       {...field}
                     />
@@ -235,7 +256,7 @@ export function SetupPage() {
                   <FormControl>
                     <Input
                       placeholder="例如:管理员"
-                      className="h-10"
+                      className="h-11"
                       disabled={isPending}
                       {...field}
                     />
@@ -256,7 +277,7 @@ export function SetupPage() {
                       type="password"
                       autoComplete="new-password"
                       placeholder="至少 8 位"
-                      className="h-10"
+                      className="h-11"
                       disabled={isPending}
                       {...field}
                     />
@@ -268,7 +289,7 @@ export function SetupPage() {
                         <span
                           key={i}
                           className={cn(
-                            'h-1 flex-1 rounded-full transition-colors',
+                            'h-1.5 flex-1 rounded-full transition-colors',
                             i <= strength
                               ? STRENGTH_COLORS[strength]
                               : 'bg-muted',
@@ -276,8 +297,8 @@ export function SetupPage() {
                         />
                       ))}
                     </div>
-                    <span className="w-10 text-right text-[10px] tabular-nums text-muted-foreground">
-                      {STRENGTH_LABELS[strength]}
+                    <span role="status" aria-live="polite" className="shrink-0 text-right text-xs text-muted-foreground">
+                      {pwValue ? `密码强度：${STRENGTH_LABELS[strength] || '太弱'}` : '等待输入'}
                     </span>
                   </div>
                   <FormMessage />
@@ -298,7 +319,7 @@ export function SetupPage() {
                       type="password"
                       autoComplete="new-password"
                       placeholder="再次输入密码"
-                      className="h-10"
+                      className="h-11"
                       disabled={isPending}
                       {...field}
                     />
@@ -312,7 +333,7 @@ export function SetupPage() {
               control={form.control}
               name="acknowledged"
               render={({ field }) => (
-                <FormItem className="rounded-md border border-border/60 bg-muted/30 p-3">
+                <FormItem className="rounded-xl border border-border bg-surface-2 p-4">
                   <div className="flex items-start gap-2">
                     <FormControl>
                       <Checkbox
@@ -322,15 +343,15 @@ export function SetupPage() {
                         }
                         disabled={isPending}
                         id="acknowledged"
-                        className="mt-0.5"
+                        className="mt-0.5 shrink-0"
                       />
                     </FormControl>
                     <Label
                       htmlFor="acknowledged"
-                      className="cursor-pointer text-xs font-normal leading-relaxed text-foreground"
+                      className="min-w-0 cursor-pointer text-xs font-normal leading-6 text-foreground"
                     >
-                      我已了解 — 主密钥丢失或泄露后,所有加密配置(脚本 cookie / 推送
-                      token 等)将无法恢复,需重置数据库。完成创建后会立即去备份。
+                      我已了解：丢失主密钥会导致加密配置无法解密，泄露主密钥会危及凭据安全。
+                      创建后，我会单独备份并妥善保管主密钥。
                     </Label>
                   </div>
                   <FormMessage className="mt-1.5" />
@@ -341,7 +362,7 @@ export function SetupPage() {
             {formError ? (
               <Alert variant="destructive" className="py-3">
                 <AlertCircle size={14} strokeWidth={1.75} />
-                <AlertDescription className="text-xs">
+                <AlertDescription className="break-words text-xs">
                   {formError}
                 </AlertDescription>
               </Alert>
@@ -349,8 +370,9 @@ export function SetupPage() {
 
             <Button
               type="submit"
-              disabled={isPending}
-              className="h-10 w-full gap-2"
+              size="lg"
+              disabled={isPending || !canSetup}
+              className="w-full"
             >
               {isPending ? (
                 <>
@@ -367,17 +389,14 @@ export function SetupPage() {
           </form>
         </Form>
 
-        <div className="mt-6 flex items-center justify-between text-xs text-muted-foreground">
-          <span className="tabular-nums">v0.1.0</span>
-          <Link
-            to="/login"
-            className="rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
-          >
-            已有账户 · 去登录
-          </Link>
-        </div>
-      </CardContent>
-    </Card>
+      </div>
+      <div className="mt-6 flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+        <span>账户信息仅保存在你的服务器</span>
+        <Link to="/login" className="font-medium text-primary hover:underline">
+          已有账户，去登录
+        </Link>
+      </div>
+    </section>
   );
 }
 

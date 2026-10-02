@@ -103,7 +103,7 @@ export const SecretInput = forwardRef<HTMLInputElement, SecretInputProps>(functi
         className="pointer-events-none absolute left-3 text-muted-foreground/60"
         aria-hidden
       >
-        <Lock className="size-3.5" strokeWidth={1.75} />
+        <Lock className="size-3.5" />
       </span>
       <Input
         ref={ref}
@@ -124,27 +124,27 @@ export const SecretInput = forwardRef<HTMLInputElement, SecretInputProps>(functi
           showPlaceholder && 'placeholder:text-muted-foreground/80 placeholder:italic',
         )}
         aria-describedby={isSet ? `${inputId}-hint` : undefined}
-      />
+ />
       <div className="absolute right-1.5 flex items-center gap-0.5">
         {allowCopy && showText ? (
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="size-7 p-0 text-muted-foreground hover:text-foreground"
+            className="size-8 p-0 text-muted-foreground hover:text-foreground"
             onClick={handleCopy}
             disabled={disabled || !displayValue}
             aria-label="复制"
             title="复制"
           >
-            <Copy className="size-3.5" strokeWidth={1.75} />
+            <Copy className="size-3.5" />
           </Button>
         ) : null}
         <Button
           type="button"
           variant="ghost"
           size="sm"
-          className="size-7 p-0 text-muted-foreground hover:text-foreground"
+          className="size-8 p-0 text-muted-foreground hover:text-foreground"
           onClick={() => setShowText((s) => !s)}
           disabled={disabled}
           aria-label={showText ? '隐藏' : '显示'}
@@ -152,9 +152,9 @@ export const SecretInput = forwardRef<HTMLInputElement, SecretInputProps>(functi
           title={showText ? '隐藏' : '显示'}
         >
           {showText ? (
-            <EyeOff className="size-3.5" strokeWidth={1.75} />
+            <EyeOff className="size-3.5" />
           ) : (
-            <Eye className="size-3.5" strokeWidth={1.75} />
+            <Eye className="size-3.5" />
           )}
         </Button>
       </div>

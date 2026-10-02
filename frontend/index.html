@@ -5,7 +5,8 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#5865F2" />
+    <meta name="theme-color" content="#f4f5f9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0c13" media="(prefers-color-scheme: dark)" />
     <!-- 禁用浏览器/扩展自动翻译。Edge/Chrome Translate 会替换文本节点,
          破坏 React reconciler 引用,导致 "insertBefore Failed" 运行时崩。
          界面已是中文,无需再翻译,直接关掉。 -->
@@ -17,7 +18,7 @@
     />
     <title>签到管家</title>
     <!-- 字体 self-hosted via @fontsource-variable,无需 preload Google Fonts -->
-    <!-- 防 FOUC:在 main.tsx 挂载前先按 prefers-color-scheme 给 html 加 .dark -->
+    <!-- 防 FOUC:挂载前先套深浅色与缓存的主题色(主题色 CSS 必须匹配固定格式才会注入) -->
     <script>
       (function () {
         try {
@@ -25,6 +26,14 @@
           var systemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
           var dark = stored === 'dark' || ((stored === null || stored === 'system') && systemDark);
           if (dark) document.documentElement.classList.add('dark');
+          var css = localStorage.getItem('signin-panel-palette-css');
+          var shape = /^:root\{--primary:#[0-9a-f]{6};--primary-foreground:#[0-9a-f]{6};--ring:#[0-9a-f]{6};\}\.dark\{--primary:#[0-9a-f]{6};--primary-foreground:#[0-9a-f]{6};--ring:#[0-9a-f]{6};\}$/i;
+          if (css && shape.test(css)) {
+            var style = document.createElement('style');
+            style.id = 'theme-overrides';
+            style.textContent = css;
+            document.head.appendChild(style);
+          }
         } catch (e) {}
       })();
     </script>

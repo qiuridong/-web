@@ -100,7 +100,7 @@ export function ScriptFileList({ slug, onView, onEdit }: ScriptFileListProps) {
     <Card className="p-0">
       <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
         <div className="flex items-center gap-2">
-          <Code2 className="size-4 text-muted-foreground" strokeWidth={1.75} />
+          <Code2 className="size-4 text-muted-foreground" />
           <h3 className="text-sm font-semibold text-foreground">脚本文件</h3>
           {files && files.length > 0 ? (
             <span className="text-xs text-muted-foreground tabular-nums">
@@ -110,27 +110,26 @@ export function ScriptFileList({ slug, onView, onEdit }: ScriptFileListProps) {
         </div>
         <div className="flex items-center gap-3">
           {backupCount > 0 ? (
-            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
               <Checkbox
                 checked={showBackups}
                 onCheckedChange={(v) => setShowBackups(!!v)}
                 className="size-3.5"
-              />
+ />
               显示备份 ({backupCount})
             </label>
           ) : null}
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 px-2"
+            className="h-8 px-2"
             onClick={() => refetch()}
             disabled={isFetching}
             aria-label="刷新文件列表"
           >
             <RefreshCw
               className={cn('size-3.5', isFetching && 'animate-spin')}
-              strokeWidth={1.75}
-            />
+ />
           </Button>
         </div>
       </div>
@@ -154,7 +153,7 @@ export function ScriptFileList({ slug, onView, onEdit }: ScriptFileListProps) {
           title="目录为空"
           description="磁盘上还没有任何脚本文件"
           className="py-8"
-        />
+ />
       ) : (
         <TooltipProvider>
           <ul className="divide-y divide-border/70">
@@ -164,22 +163,21 @@ export function ScriptFileList({ slug, onView, onEdit }: ScriptFileListProps) {
               return (
                 <li
                   key={f.path}
-                  className="flex items-center gap-3 px-4 py-2 transition-colors hover:bg-muted/30"
+                  className="flex items-center gap-3 px-4 py-2 transition-colors hover:bg-surface-2/60"
                 >
                   <Icon
                     className={cn('size-4 shrink-0', colorCls)}
-                    strokeWidth={1.75}
-                  />
+ />
                   <div className="min-w-0 flex-1">
                     <p className="truncate font-mono text-xs text-foreground">
                       {f.path}
                     </p>
                   </div>
-                  <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground sm:inline">
+                  <span className="hidden shrink-0 font-mono text-xs tabular-nums text-muted-foreground sm:inline">
                     {formatBytes(f.size)}
                   </span>
                   <span
-                    className="hidden w-24 shrink-0 text-right text-[11px] text-muted-foreground md:inline"
+                    className="hidden w-24 shrink-0 text-right text-xs text-muted-foreground md:inline"
                     title={f.mtime}
                   >
                     {formatRelative(f.mtime)}
@@ -190,11 +188,11 @@ export function ScriptFileList({ slug, onView, onEdit }: ScriptFileListProps) {
                         <Button
                           variant="ghost"
                           size="sm"
-                          className="h-7 w-7 p-0"
+                          className="h-8 w-7 p-0"
                           onClick={() => onView?.(f)}
                           aria-label="查看文件"
                         >
-                          <Eye className="size-3.5" strokeWidth={1.75} />
+                          <Eye className="size-3.5" />
                         </Button>
                       </TooltipTrigger>
                       <TooltipContent side="top" className="text-xs">
@@ -207,12 +205,12 @@ export function ScriptFileList({ slug, onView, onEdit }: ScriptFileListProps) {
                           <Button
                             variant="ghost"
                             size="sm"
-                            className="h-7 w-7 p-0"
+                            className="h-8 w-7 p-0"
                             onClick={() => onEdit?.(f)}
                             disabled={!f.editable}
                             aria-label="编辑文件"
                           >
-                            <Pencil className="size-3.5" strokeWidth={1.75} />
+                            <Pencil className="size-3.5" />
                           </Button>
                         </span>
                       </TooltipTrigger>

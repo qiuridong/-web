@@ -1,113 +1,89 @@
 /**
- * <PageHeader> — 统一页头
+ * <PageHeader> — 全站统一页头：可选面包屑 → 标题 + 说明 → 右侧操作区。
  *
- * 设计契约:`进度/设计/前端UI设计.md` § 4(公共组件清单)、§ 3(关键页面 wireframe)。
- *
- * 结构:
- *   [可选 breadcrumb]
- *   ┌──────────────────────────────────────┐
- *   │ Title                       [actions] │
- *   │ description(muted, 小字)             │
- *   └──────────────────────────────────────┘
- *   ─── 底部 border-b ───
- *
- * 用法:
- *   <PageHeader
- *     title="脚本"
- *     description="已发现 12 个插件,启用 8 个"
- *     breadcrumb={[{ label: '首页', to: '/dashboard' }, { label: '脚本' }]}
- *     actions={<><Button variant="outline">扫描</Button><Button>新建实例</Button></>}
- *   />
+ * 标题用正常字距的中文粗体(不再使用负字距与等宽英文刻度)；
+ * 窄屏时操作区换到标题下方并允许横向滑动，按钮保持可点尺寸。
  */
-import { Fragment } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import type { ReactNode } from 'react';
-import { ChevronRight } from 'lucide-react';
-
+import { ChevronRight, type LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-export interface BreadcrumbItem {
+export interface PageCrumb {
   label: string;
-  /** 不传则不可点击(当前页) */
   to?: string;
 }
 
 export interface PageHeaderProps {
   title: string;
-  description?: string;
-  breadcrumb?: BreadcrumbItem[];
+  description?: ReactNode;
+  breadcrumb?: PageCrumb[];
   actions?: ReactNode;
+  /** 标题右侧的状态信息(如实时跟随开关、服务状态) */
+  aside?: ReactNode;
+  /** 标题左侧图标 */
+  icon?: LucideIcon;
+  /** 自定义标题左侧媒体(如脚本彩色图标砖);优先于 icon */
+  media?: ReactNode;
   className?: string;
 }
+
+/** @deprecated 使用 PageCrumb */
+export type BreadcrumbItem = PageCrumb;
 
 export function PageHeader({
   title,
   description,
   breadcrumb,
   actions,
+  aside,
+  icon: Icon,
+  media,
   className,
 }: PageHeaderProps) {
   return (
-    <header
-      className={cn(
-        'flex flex-col gap-3 border-b border-border pb-5 mb-6',
-        className,
-      )}
-    >
-      {breadcrumb && breadcrumb.length > 0 ? (
-        <nav
-          aria-label="breadcrumb"
-          className="flex items-center gap-1 text-xs text-muted-foreground"
-        >
-          {breadcrumb.map((item, i) => {
-            const isLast = i === breadcrumb.length - 1;
-            return (
-              <Fragment key={`${item.label}-${i}`}>
-                {item.to && !isLast ? (
-                  <Link
-                    to={item.to}
-                    className="rounded px-1 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
-                  >
-                    {item.label}
-                  </Link>
-                ) : (
-                  <span
-                    className={cn(
-                      'px-1 py-0.5',
-                      isLast && 'font-medium text-foreground',
-                    )}
-                    aria-current={isLast ? 'page' : undefined}
-                  >
-                    {item.label}
-                  </span>
-                )}
-                {!isLast ? (
-                  <ChevronRight
-                    size={12}
-                    strokeWidth={1.75}
-                    className="text-muted-foreground/60"
-                    aria-hidden
-                  />
-                ) : null}
-              </Fragment>
-            );
-          })}
+    <header className={cn('flex flex-col gap-4', className)}>
+      {breadcrumb?.length ? (
+        <nav aria-label="面包屑" className="flex flex-wrap items-center gap-1.5 text-[13px] text-muted-foreground">
+          {breadcrumb.map((crumb, index) => (
+            <Fragment key={index}>
+              {index > 0 && <ChevronRight size={14} aria-hidden className="opacity-60" />}
+              {crumb.to ? (
+                <Link className="rounded-md px-1 py-0.5 transition-colors hover:bg-accent hover:text-foreground" to={crumb.to}>
+                  {crumb.label}
+                </Link>
+              ) : (
+                <span aria-current="page" className="px-1 text-foreground">
+                  {crumb.label}
+                </span>
+              )}
+            </Fragment>
+          ))}
         </nav>
       ) : null}
-
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[28px]">
-            {title}
-          </h1>
-          {description ? (
-            <p className="text-sm leading-relaxed text-muted-foreground">
-              {description}
-            </p>
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+        <div className="flex min-w-0 items-start gap-3.5">
+          {media ? (
+            <div className="shrink-0">{media}</div>
+          ) : Icon ? (
+            <span className="mt-0.5 hidden size-11 shrink-0 place-items-center rounded-2xl bg-primary/10 text-primary ring-1 ring-primary/15 sm:grid">
+              <Icon size={22} strokeWidth={1.9} aria-hidden />
+            </span>
           ) : null}
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <h1 className="text-[22px] font-bold leading-tight text-foreground sm:text-[26px]">{title}</h1>
+              {aside ? <div className="flex items-center">{aside}</div> : null}
+            </div>
+            {description ? (
+              <div className="mt-1.5 max-w-3xl text-sm leading-6 text-muted-foreground text-pretty">{description}</div>
+            ) : null}
+          </div>
         </div>
         {actions ? (
-          <div className="flex shrink-0 items-center gap-2">{actions}</div>
+          <div className="no-scrollbar -mx-1 flex shrink-0 items-center gap-2 overflow-x-auto px-1 pb-0.5 lg:mx-0 lg:overflow-visible lg:px-0 lg:pb-0">
+            {actions}
+          </div>
         ) : null}
       </div>
     </header>

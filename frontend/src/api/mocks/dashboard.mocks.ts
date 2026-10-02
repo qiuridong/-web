@@ -165,7 +165,7 @@ export interface TimelineRow {
   instance_name: string;
   status: 'pending' | 'running' | 'success' | 'failure' | 'error' | 'timeout' | 'cancelled';
   duration_ms: number | null;
-  trigger_type: 'manual' | 'scheduled' | 'retry' | 'api';
+  trigger_type: 'manual' | 'scheduled' | 'retry' | 'api' | 'relay';
   /** stdout 摘要(前 200 字符)用于 hover 展开 */
   stdout_preview?: string;
   result_message?: string | null;

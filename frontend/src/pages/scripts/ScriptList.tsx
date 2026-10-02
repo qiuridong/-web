@@ -1,25 +1,14 @@
 /**
  * /scripts — 脚本列表页
  *
- * 设计契约:`进度/设计/前端UI设计.md` § 3.4(脚本列表 wireframe)、§ 4、§ 8。
- *
- * 页面结构:
- *   PageHeader(标题/描述/扫描按钮)
- *   工具栏(搜索 Input + 状态 Select + 视图切换 Tabs)
- *   ┌──────────── Tabs ────────────┐
- *   │ 卡片视图 → ScriptCard grid    │
- *   │ 表格视图 → DataTable          │
- *   └───────────────────────────────┘
- *
- * 数据 hooks:useScripts / useScanScripts / useEnableScript / useDisableScript / useDeleteScript
- *
- * 删除走 AlertDialog 二次确认,确认后调 DELETE /api/v1/scripts/{slug}?confirm=true。
+ * 页头(扫描 / 市场 / 添加) → 搜索 + 状态分段 + 视图切换 → 卡片网格或表格。
+ * 删除走二次确认:logical 仅移除登记(下次扫描会重新发现),full 连同磁盘文件删除。
+ * 货架「导入到管家」跳转 /scripts?import=<url> 时自动打开上传对话框的 URL 导入分支。
  */
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { useDebounce } from '@/hooks/useDebounce';
 import {
-  Boxes,
   ExternalLink,
   Eye,
   LayoutGrid,
@@ -29,23 +18,19 @@ import {
   PlayCircle,
   Plus,
   RefreshCw,
+  ScanSearch,
+  ScrollText,
   Search,
   Store,
   Table as TableIcon,
   Trash2,
   TriangleAlert,
+  X,
 } from 'lucide-react';
 import type { ColumnDef } from '@tanstack/react-table';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -70,7 +55,11 @@ import {
 import DataTable from '@/components/common/DataTable';
 import EmptyState from '@/components/common/EmptyState';
 import PageHeader from '@/components/common/PageHeader';
-import { ScriptCard, type ScriptCardData } from '@/components/common/ScriptCard';
+import { PageShell } from '@/components/layout/PageShell';
+import { ScriptCard } from '@/components/common/ScriptCard';
+import { EntityIcon } from '@/components/common/EntityIcon';
+import { StatusDot } from '@/components/common/StatusIndicator';
+import { Meter } from '@/components/common/Meter';
 import UploadScriptDialog from './components/UploadScriptDialog';
 
 import { useScriptFullDelete } from '@/api/hooks/useScriptFiles';
@@ -83,54 +72,49 @@ import {
   type ScriptListItem,
 } from '@/api/hooks/scripts';
 import { formatRelative } from '@/lib/format';
+import { toRunState } from '@/lib/run-state';
 import { cn } from '@/lib/utils';
+import { QueryFeedback } from '@/components/common/QueryFeedback';
 
 type ViewMode = 'card' | 'table';
 type EnabledFilter = 'all' | 'enabled' | 'disabled';
 
+const ENABLED_OPTIONS: { value: EnabledFilter; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'enabled', label: '已启用' },
+  { value: 'disabled', label: '已禁用' },
+];
+
 export function ScriptList() {
   const navigate = useNavigate();
 
-  // === 状态:搜索 / 筛选 / 视图 ===
   const [searchRaw, setSearchRaw] = useState('');
   const search = useDebounce(searchRaw, 250);
   const [enabledFilter, setEnabledFilter] = useState<EnabledFilter>('all');
   const [view, setView] = useState<ViewMode>('card');
 
-  // === 数据 ===
   const filter = useMemo(
     () => ({
-      ...(enabledFilter === 'enabled'
-        ? { enabled: true }
-        : enabledFilter === 'disabled'
-          ? { enabled: false }
-          : {}),
+      ...(enabledFilter === 'enabled' ? { enabled: true } : enabledFilter === 'disabled' ? { enabled: false } : {}),
       ...(search ? { search } : {}),
     }),
     [enabledFilter, search],
   );
-  const { data: scripts, isLoading, isFetching, refetch } = useScripts(filter);
+  const { data: scripts, isLoading, isFetching, refetch, isError, error, dataUpdatedAt } = useScripts(filter);
 
-  // === Mutations ===
   const scan = useScanScripts();
   const enable = useEnableScript();
   const disable = useDisableScript();
   const remove = useDeleteScript();
   const removeFull = useScriptFullDelete();
 
-  // === 删除二次确认 ===
-  // mode='logical' → useDeleteScript(仅删 DB,保留磁盘文件,下次 scan 又会发现)
-  // mode='full'    → useScriptFullDelete(删 DB + 磁盘文件,真正消失,不可恢复)
-  const [deleteTarget, setDeleteTarget] = useState<
-    { script: ScriptListItem; mode: 'logical' | 'full' } | null
-  >(null);
+  // mode='logical' → 仅删 DB 登记(下次 scan 又会发现);mode='full' → 连同磁盘文件删除
+  const [deleteTarget, setDeleteTarget] = useState<{ script: ScriptListItem; mode: 'logical' | 'full' } | null>(null);
   const deleting = remove.isPending || removeFull.isPending;
 
-  // === 上传 Dialog ===
   const [uploadOpen, setUploadOpen] = useState(false);
 
-  // === 货架对接:?import=<bundle url> 拦截 ===
-  // 货架「导入到管家」跳 /scripts?import=<url> → 自动打开上传 Dialog 的「从 URL 导入」分支并预填。
+  // 货架对接:?import=<bundle url> → 自动打开上传 Dialog 的「从 URL 导入」并预填
   const [searchParams, setSearchParams] = useSearchParams();
   const [importUrl, setImportUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -138,18 +122,17 @@ export function ScriptList() {
     if (imp) {
       setImportUrl(imp);
       setUploadOpen(true);
-      // 消费后清掉 query,避免刷新/返回再次触发,也不影响手动开关 Dialog
+      // 消费后清掉 query,避免刷新/返回再次触发
       const next = new URLSearchParams(searchParams);
       next.delete('import');
       setSearchParams(next, { replace: true });
     }
   }, [searchParams, setSearchParams]);
 
-  // === 派生 ===
   const isEmpty = !isLoading && (!scripts || scripts.length === 0);
   const showFiltered = enabledFilter !== 'all' || !!search;
+  const enabledCount = scripts?.filter((s) => s.enabled).length ?? 0;
 
-  // === 列定义(卡片视图不用,但表格视图用) ===
   const columns = useMemo<ColumnDef<ScriptListItem>[]>(
     () => [
       {
@@ -160,29 +143,17 @@ export function ScriptList() {
         cell: ({ row }) => {
           const s = row.original;
           return (
-            <div className="flex min-w-0 items-center gap-2.5">
-              <ScriptInitial slug={s.slug} name={s.name} />
+            <div className="flex min-w-0 items-center gap-3">
+              <EntityIcon size="sm" seed={s.slug} name={s.name} svg={s.icon_svg} />
               <div className="min-w-0">
-                <div className="truncate text-sm font-medium text-foreground">
-                  {s.name}
-                </div>
-                <div className="truncate font-mono text-[11px] text-muted-foreground/80">
-                  {s.slug}
+                <div className="truncate text-sm font-medium text-foreground">{s.name}</div>
+                <div className="truncate font-mono text-xs text-muted-foreground">
+                  {s.slug} · v{s.version}
                 </div>
               </div>
             </div>
           );
         },
-      },
-      {
-        accessorKey: 'version',
-        header: '版本',
-        enableSorting: true,
-        cell: ({ getValue }) => (
-          <span className="font-mono text-xs text-muted-foreground tabular-nums">
-            v{(getValue() as string) ?? '—'}
-          </span>
-        ),
       },
       {
         accessorKey: 'instance_count',
@@ -192,14 +163,31 @@ export function ScriptList() {
           const c = row.original.instance_count ?? 0;
           const e = row.original.instance_enabled_count ?? 0;
           return (
-            <span className="tabular-nums text-sm text-foreground">
+            <span className="text-sm num">
               {c}
-              {c !== e ? (
-                <span className="ml-1 text-xs text-muted-foreground">
-                  ({e} 启用)
-                </span>
-              ) : null}
+              {c !== e ? <span className="ml-1 text-xs text-muted-foreground">（{e} 启用）</span> : null}
             </span>
+          );
+        },
+      },
+      {
+        id: 'rate',
+        header: '近 7 天成功率',
+        enableSorting: false,
+        cell: ({ row }) => {
+          const rate = row.original.success_rate_7d;
+          return (
+            <div className="flex w-36 items-center gap-2">
+              <Meter
+                size="sm"
+                label={`${row.original.name} 近 7 天成功率`}
+                value={rate === null || rate === undefined ? null : rate * 100}
+                tone={rate !== null && rate !== undefined && rate < 0.8 ? 'warning' : 'success'}
+              />
+              <span className="w-10 shrink-0 text-right text-xs num text-muted-foreground">
+                {rate === null || rate === undefined ? '暂无' : `${Math.round(rate * 100)}%`}
+              </span>
+            </div>
           );
         },
       },
@@ -207,25 +195,21 @@ export function ScriptList() {
         accessorKey: 'last_run_status',
         header: '上次执行',
         enableSorting: false,
-        cell: ({ row }) => {
-          const s = row.original.last_run_status;
-          const at = row.original.last_run_at;
-          return (
-            <div className="flex items-center gap-2">
-              <StatusDot status={s} />
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {at ? formatRelative(at) : '—'}
-              </span>
-            </div>
-          );
-        },
+        cell: ({ row }) => (
+          <div className="flex items-center gap-2 whitespace-nowrap">
+            <StatusDot state={toRunState(row.original.last_run_status)} />
+            <span className="text-xs text-muted-foreground">
+              {row.original.last_run_at ? formatRelative(row.original.last_run_at) : ''}
+            </span>
+          </div>
+        ),
       },
       {
         accessorKey: 'default_cron',
-        header: 'cron',
+        header: '默认计划',
         enableSorting: false,
         cell: ({ getValue }) => (
-          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+          <code className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
             {(getValue() as string) ?? '—'}
           </code>
         ),
@@ -235,21 +219,7 @@ export function ScriptList() {
         header: '状态',
         enableSorting: true,
         cell: ({ getValue }) =>
-          (getValue() as boolean) ? (
-            <Badge
-              variant="outline"
-              className="border-success/30 bg-success/10 font-normal text-success"
-            >
-              启用
-            </Badge>
-          ) : (
-            <Badge
-              variant="outline"
-              className="border-muted-foreground/20 font-normal text-muted-foreground"
-            >
-              禁用
-            </Badge>
-          ),
+          (getValue() as boolean) ? <Badge variant="success">启用</Badge> : <Badge variant="muted">禁用</Badge>,
       },
       {
         id: 'actions',
@@ -263,11 +233,8 @@ export function ScriptList() {
                 script={s}
                 onView={() => navigate(`/scripts/${s.slug}`)}
                 onToggle={() => {
-                  if (s.enabled) {
-                    disable.mutate(s.slug);
-                  } else {
-                    enable.mutate(s.slug);
-                  }
+                  if (s.enabled) disable.mutate(s.slug);
+                  else enable.mutate(s.slug);
                 }}
                 onDelete={(mode) => setDeleteTarget({ script: s, mode })}
               />
@@ -279,139 +246,121 @@ export function ScriptList() {
     [navigate, enable, disable],
   );
 
-  // === 操作:统一封装,卡片视图也复用 ===
-  const handleScan = () => {
-    scan.mutate();
-  };
-
   return (
-    <div className="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 sm:py-8">
+    <PageShell>
       <PageHeader
         title="脚本"
+        icon={ScrollText}
         description={
           scripts && scripts.length > 0
-            ? `已发现 ${scripts.length} 个插件,启用 ${scripts.filter((s) => s.enabled).length} 个`
-            : '点击「扫描脚本」从 scripts/ 目录发现可用插件'
+            ? `已发现 ${scripts.length} 个脚本，其中 ${enabledCount} 个已启用。每个脚本可以创建多个实例分别签到。`
+            : '把签到脚本放进 scripts/ 目录或从脚本市场导入，然后扫描发现它们。'
         }
         actions={
           <>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => refetch()}
-              disabled={isFetching}
-            >
-              <RefreshCw
-                className={cn('size-4', isFetching && 'animate-spin')}
-                strokeWidth={1.75}
-              />
-              <span className="ml-1.5 hidden sm:inline">刷新</span>
+            <Button variant="ghost" size="icon" onClick={() => refetch()} disabled={isFetching} aria-label="刷新列表">
+              <RefreshCw className={cn(isFetching && 'animate-spin')} />
             </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleScan}
-              disabled={scan.isPending}
-            >
-              {scan.isPending ? (
-                <Loader2 className="size-4 animate-spin" strokeWidth={1.75} />
-              ) : (
-                <RefreshCw className="size-4" strokeWidth={1.75} />
-              )}
-              <span className="ml-1.5">重新扫描</span>
+            <Button variant="outline" onClick={() => scan.mutate()} disabled={scan.isPending}>
+              {scan.isPending ? <Loader2 className="animate-spin" /> : <ScanSearch />}
+              重新扫描
             </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => navigate('/scripts/marketplace')}
-            >
-              <Store className="size-4" strokeWidth={1.75} />
-              <span className="ml-1.5 hidden sm:inline">脚本市场</span>
+            <Button variant="outline" onClick={() => navigate('/scripts/marketplace')}>
+              <Store />
+              脚本市场
             </Button>
             <Button onClick={() => setUploadOpen(true)}>
-              <Plus className="size-4" strokeWidth={2} />
-              <span className="ml-1.5">添加脚本</span>
+              <Plus />
+              添加脚本
             </Button>
           </>
         }
       />
 
-      {/* 工具栏 */}
-      <div className="mb-5 flex flex-wrap items-center gap-2">
-        <div className="relative min-w-0 flex-1 sm:max-w-sm">
-          <Search
-            className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
-            strokeWidth={1.75}
-          />
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="relative w-full sm:max-w-xs">
+          <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
           <Input
             value={searchRaw}
             onChange={(e) => setSearchRaw(e.target.value)}
-            placeholder="搜索脚本名 / slug / 描述..."
-            className="h-9 pl-8 text-sm"
+            placeholder="搜索名称、标识或描述"
+            aria-label="搜索脚本"
+            className="pl-9 pr-9"
           />
+          {searchRaw ? (
+            <button
+              type="button"
+              onClick={() => setSearchRaw('')}
+              className="absolute right-1.5 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+              aria-label="清空搜索"
+            >
+              <X size={14} />
+            </button>
+          ) : null}
         </div>
-        <Select
-          value={enabledFilter}
-          onValueChange={(v) => setEnabledFilter(v as EnabledFilter)}
-        >
-          <SelectTrigger className="h-9 w-[120px] text-sm">
-            <SelectValue placeholder="状态" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">全部</SelectItem>
-            <SelectItem value="enabled">已启用</SelectItem>
-            <SelectItem value="disabled">已禁用</SelectItem>
-          </SelectContent>
-        </Select>
-        <div className="ml-auto">
+        <div className="flex items-center justify-between gap-2 sm:flex-1">
+          <div className="flex gap-1.5" role="group" aria-label="脚本状态筛选">
+            {ENABLED_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={enabledFilter === option.value}
+                onClick={() => setEnabledFilter(option.value)}
+                className={cn(
+                  'h-9 rounded-full border px-3.5 text-[13px] font-medium transition-colors',
+                  enabledFilter === option.value
+                    ? 'border-primary/30 bg-primary text-primary-foreground shadow-sm'
+                    : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
           <Tabs value={view} onValueChange={(v) => setView(v as ViewMode)}>
-            <TabsList className="h-9">
-              <TabsTrigger
-                value="card"
-                className="h-7 gap-1.5 px-2.5 text-xs"
-                aria-label="卡片视图"
-              >
-                <LayoutGrid className="size-3.5" strokeWidth={1.75} />
-                卡片
+            <TabsList>
+              <TabsTrigger value="card" aria-label="卡片视图">
+                <LayoutGrid />
+                <span className="max-sm:hidden">卡片</span>
               </TabsTrigger>
-              <TabsTrigger
-                value="table"
-                className="h-7 gap-1.5 px-2.5 text-xs"
-                aria-label="表格视图"
-              >
-                <TableIcon className="size-3.5" strokeWidth={1.75} />
-                表格
+              <TabsTrigger value="table" aria-label="表格视图">
+                <TableIcon />
+                <span className="max-sm:hidden">表格</span>
               </TabsTrigger>
             </TabsList>
           </Tabs>
         </div>
       </div>
 
-      {/* 空状态(无过滤时)*/}
-      {isEmpty && !showFiltered ? (
-        <div className="rounded-xl border-2 border-dashed border-border bg-card/30">
+      {isError && (
+        <QueryFeedback error={error} hasData={!!scripts} updatedAt={dataUpdatedAt} onRetry={() => refetch()} fetching={isFetching} />
+      )}
+      {isError && !scripts ? null : isEmpty && !showFiltered ? (
+        <div className="panel">
           <EmptyState
-            icon={Boxes}
+            icon={ScrollText}
             title="还没有脚本"
-            description="在 scripts/ 目录放入 manifest.yaml + main.py,然后点击下方按钮触发扫描"
+            description="在 scripts/ 目录放入 manifest.yaml 与 main.py，或从脚本市场一键导入。"
             action={
-              <Button onClick={handleScan} disabled={scan.isPending}>
-                {scan.isPending ? (
-                  <Loader2 className="size-4 animate-spin" strokeWidth={1.75} />
-                ) : (
-                  <RefreshCw className="size-4" strokeWidth={1.75} />
-                )}
-                <span className="ml-1.5">立即扫描</span>
-              </Button>
+              <>
+                <Button onClick={() => scan.mutate()} disabled={scan.isPending}>
+                  {scan.isPending ? <Loader2 className="animate-spin" /> : <ScanSearch />}
+                  立即扫描
+                </Button>
+                <Button variant="outline" onClick={() => navigate('/scripts/marketplace')}>
+                  <Store />
+                  浏览脚本市场
+                </Button>
+              </>
             }
           />
         </div>
       ) : isEmpty && showFiltered ? (
-        <div className="rounded-xl border-2 border-dashed border-border bg-card/30">
+        <div className="panel">
           <EmptyState
             icon={Search}
             title="没有匹配的脚本"
-            description="尝试清空搜索或调整状态筛选"
+            description="尝试清空搜索或调整状态筛选。"
             action={
               <Button
                 variant="outline"
@@ -426,31 +375,37 @@ export function ScriptList() {
           />
         </div>
       ) : view === 'card' ? (
-        <ScriptCardGrid
-          scripts={scripts ?? []}
-          loading={isLoading}
-          onView={(slug) => navigate(`/scripts/${slug}`)}
-          onRun={(slug) => navigate(`/scripts/${slug}?tab=instances`)}
-          onConfigure={(slug) => navigate(`/scripts/${slug}`)}
-          onDelete={(s, mode) => setDeleteTarget({ script: s, mode })}
-        />
+        isLoading ? (
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={`sk-${i}`} className="panel h-[300px] skeleton-shimmer" />
+            ))}
+          </div>
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            {(scripts ?? []).map((s) => (
+              <ScriptCard
+                key={s.slug}
+                script={s}
+                onClick={(slug) => navigate(`/scripts/${slug}`)}
+                onTrigger={(slug) => navigate(`/scripts/${slug}?tab=instances`)}
+                onConfigure={(slug) => navigate(`/scripts/${slug}`)}
+                onDelete={(mode) => setDeleteTarget({ script: s, mode })}
+              />
+            ))}
+          </div>
+        )
       ) : (
         <DataTable<ScriptListItem, unknown>
           columns={columns}
           data={scripts ?? []}
           loading={isLoading}
           onRowClick={(row) => navigate(`/scripts/${row.slug}`)}
-          empty={
-            <EmptyState
-              icon={Boxes}
-              title="没有匹配的脚本"
-              description="尝试清空筛选或扫描"
-            />
-          }
+          hideColumnVisibility
+          empty={<EmptyState icon={ScrollText} title="没有匹配的脚本" description="尝试清空筛选或扫描" />}
         />
       )}
 
-      {/* 删除二次确认 — 根据 mode 显示不同文案 + 调对应 hook */}
       <AlertDialog
         open={!!deleteTarget}
         onOpenChange={(open) => {
@@ -459,40 +414,32 @@ export function ScriptList() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle className="flex items-center gap-2">
-              <TriangleAlert
-                className="size-5 text-danger"
-                strokeWidth={1.75}
-              />
+            <AlertDialogTitle className="flex items-center gap-2.5">
+              <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-danger/10 text-danger">
+                <TriangleAlert className="size-[18px]" aria-hidden />
+              </span>
               {deleteTarget?.mode === 'full'
-                ? `彻底删除「${deleteTarget?.script.name}」?`
-                : `从登记中移除「${deleteTarget?.script.name}」?`}
+                ? `彻底删除「${deleteTarget?.script.name}」？`
+                : `从登记中移除「${deleteTarget?.script.name}」？`}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {deleteTarget?.mode === 'full' ? (
                 <>
-                  将级联删除此脚本下的所有实例与运行记录,
-                  <strong className="ml-1 text-foreground">
-                    并永久删除磁盘文件
-                  </strong>
-                  (<code className="font-mono text-[11px]">scripts/{deleteTarget?.script.slug}/</code>
-                  )。<strong className="text-danger">此操作不可恢复</strong>。
+                  将级联删除此脚本下的所有实例与运行记录，
+                  <strong className="text-foreground">并永久删除磁盘文件</strong>（
+                  <code className="font-mono text-xs">scripts/{deleteTarget?.script.slug}/</code>
+                  ）。<strong className="text-danger">此操作不可恢复。</strong>
                 </>
               ) : (
                 <>
-                  将级联删除此脚本下的所有实例与运行记录。
-                  <strong className="ml-1 text-foreground">
-                    磁盘文件保留
-                  </strong>
-                  ,下次扫描仍可重新发现(适用临时下架)。
+                  将级联删除此脚本下的所有实例与运行记录，
+                  <strong className="text-foreground">磁盘文件保留</strong>，下次扫描仍可重新发现（适合临时下架）。
                 </>
               )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>
-              取消
-            </AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
             <AlertDialogAction
               className="bg-danger text-danger-foreground hover:bg-danger/90"
               disabled={deleting}
@@ -500,25 +447,17 @@ export function ScriptList() {
                 e.preventDefault();
                 if (!deleteTarget) return;
                 const slug = deleteTarget.script.slug;
-                const mutation =
-                  deleteTarget.mode === 'full' ? removeFull : remove;
-                mutation.mutate(slug, {
-                  onSuccess: () => setDeleteTarget(null),
-                });
+                const mutation = deleteTarget.mode === 'full' ? removeFull : remove;
+                mutation.mutate(slug, { onSuccess: () => setDeleteTarget(null) });
               }}
             >
-              {deleting ? (
-                <Loader2 className="mr-1.5 size-4 animate-spin" strokeWidth={1.75} />
-              ) : (
-                <Trash2 className="mr-1.5 size-4" strokeWidth={1.75} />
-              )}
+              {deleting ? <Loader2 className="animate-spin" /> : <Trash2 />}
               {deleteTarget?.mode === 'full' ? '彻底删除' : '确认移除'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* 上传脚本 Dialog(importUrl 非空时自动切「从 URL 导入」分支) */}
       <UploadScriptDialog
         open={uploadOpen}
         onOpenChange={(o) => {
@@ -527,129 +466,7 @@ export function ScriptList() {
         }}
         importUrl={importUrl ?? undefined}
       />
-    </div>
-  );
-}
-
-// ============== 子组件 ==============
-
-interface ScriptCardGridProps {
-  scripts: ScriptListItem[];
-  loading: boolean;
-  onView: (slug: string) => void;
-  onRun: (slug: string) => void;
-  onConfigure: (slug: string) => void;
-  onDelete?: (script: ScriptListItem, mode: 'logical' | 'full') => void;
-}
-
-function ScriptCardGrid({
-  scripts,
-  loading,
-  onView,
-  onRun,
-  onConfigure,
-  onDelete,
-}: ScriptCardGridProps) {
-  if (loading) {
-    return (
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {Array.from({ length: 6 }).map((_, i) => (
-          <div
-            key={`sk-${i}`}
-            className="h-[220px] animate-pulse rounded-xl border border-border bg-muted/30"
-          />
-        ))}
-      </div>
-    );
-  }
-  return (
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-      {scripts.map((s) => (
-        <ScriptCard
-          key={s.slug}
-          script={toCardData(s)}
-          onClick={onView}
-          onTrigger={onRun}
-          onConfigure={onConfigure}
-          onDelete={onDelete ? (mode) => onDelete(s, mode) : undefined}
-        />
-      ))}
-    </div>
-  );
-}
-
-function toCardData(s: ScriptListItem): ScriptCardData {
-  return {
-    slug: s.slug,
-    name: s.name,
-    description: s.description ?? null,
-    version: s.version,
-    enabled: s.enabled,
-    instance_count: s.instance_count,
-    instance_enabled_count: s.instance_enabled_count,
-    last_run_status: s.last_run_status,
-    last_run_at: s.last_run_at,
-    next_run_at: s.next_run_at,
-    success_rate_7d: s.success_rate_7d,
-  };
-}
-
-function ScriptInitial({ slug, name }: { slug: string; name: string }) {
-  // 与 ScriptCard 派色一致(slug → chart-N)
-  let h = 0;
-  for (let i = 0; i < slug.length; i += 1) h = (h * 31 + slug.charCodeAt(i)) | 0;
-  const variant = (Math.abs(h) % 5) + 1;
-  const first = name.trim()[0] ?? slug[0] ?? '·';
-  const isAscii = /[A-Za-z]/.test(first);
-  return (
-    <div
-      className="flex size-8 shrink-0 items-center justify-center rounded-md text-sm font-medium"
-      style={{
-        background: `color-mix(in oklch, var(--chart-${variant}) 14%, transparent)`,
-        color: `var(--chart-${variant})`,
-      }}
-      aria-hidden
-    >
-      {isAscii ? first.toUpperCase() : first}
-    </div>
-  );
-}
-
-function StatusDot({
-  status,
-}: {
-  status: ScriptListItem['last_run_status'];
-}) {
-  let color = 'text-muted-foreground/40';
-  let pulse = false;
-  switch (status) {
-    case 'success':
-      color = 'text-success';
-      break;
-    case 'failure':
-    case 'error':
-      color = 'text-danger';
-      break;
-    case 'timeout':
-      color = 'text-warning';
-      break;
-    case 'running':
-    case 'pending':
-      color = 'text-info';
-      pulse = true;
-      break;
-    default:
-      break;
-  }
-  return (
-    <span className={cn('relative inline-flex size-2 isolate', color)}>
-      <span
-        className={cn(
-          'block size-2 rounded-full bg-current',
-          pulse && 'dot-pulse',
-        )}
-      />
-    </span>
+    </PageShell>
   );
 }
 
@@ -661,31 +478,16 @@ interface ScriptRowMenuProps {
   onDelete: (mode: 'logical' | 'full') => void;
 }
 
-function ScriptRowMenu({
-  script,
-  onView,
-  onToggle,
-  onDelete,
-}: ScriptRowMenuProps) {
+function ScriptRowMenu({ script, onView, onToggle, onDelete }: ScriptRowMenuProps) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="size-7 p-0"
-          aria-label="操作"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <MoreHorizontal className="size-4" strokeWidth={1.75} />
+        <Button variant="ghost" size="icon-sm" aria-label="操作" onClick={(e) => e.stopPropagation()}>
+          <MoreHorizontal />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent
-        align="end"
-        className="w-44"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <DropdownMenuLabel className="text-xs">脚本操作</DropdownMenuLabel>
+      <DropdownMenuContent align="end" className="w-52" onClick={(e) => e.stopPropagation()}>
+        <DropdownMenuLabel>脚本操作</DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuItem
           onClick={(e) => {
@@ -693,8 +495,8 @@ function ScriptRowMenu({
             onView();
           }}
         >
-          <Eye className="mr-2 size-3.5" strokeWidth={1.75} />
-          详情
+          <Eye />
+          查看详情
         </DropdownMenuItem>
         <DropdownMenuItem
           onClick={(e) => {
@@ -702,17 +504,8 @@ function ScriptRowMenu({
             onToggle();
           }}
         >
-          {script.enabled ? (
-            <>
-              <Pause className="mr-2 size-3.5" strokeWidth={1.75} />
-              禁用
-            </>
-          ) : (
-            <>
-              <PlayCircle className="mr-2 size-3.5" strokeWidth={1.75} />
-              启用
-            </>
-          )}
+          {script.enabled ? <Pause /> : <PlayCircle />}
+          {script.enabled ? '禁用' : '启用'}
         </DropdownMenuItem>
         {script.homepage ? (
           <DropdownMenuItem
@@ -721,30 +514,30 @@ function ScriptRowMenu({
               window.open(script.homepage!, '_blank', 'noopener,noreferrer');
             }}
           >
-            <ExternalLink className="mr-2 size-3.5" strokeWidth={1.75} />
-            主页
+            <ExternalLink />
+            打开主页
           </DropdownMenuItem>
         ) : null}
         <DropdownMenuSeparator />
         <DropdownMenuItem
-          className="text-danger focus:text-danger"
+          className="text-danger focus:text-danger [&_svg]:!text-danger"
           onClick={(e) => {
             e.stopPropagation();
             onDelete('logical');
           }}
         >
-          <Trash2 className="mr-2 size-3.5" strokeWidth={1.75} />
-          移除登记(保留文件)
+          <Trash2 />
+          移除登记（保留文件）
         </DropdownMenuItem>
         <DropdownMenuItem
-          className="text-danger focus:text-danger"
+          className="text-danger focus:text-danger [&_svg]:!text-danger"
           onClick={(e) => {
             e.stopPropagation();
             onDelete('full');
           }}
         >
-          <Trash2 className="mr-2 size-3.5" strokeWidth={1.75} />
-          彻底删除(含磁盘文件)
+          <Trash2 />
+          彻底删除（含磁盘文件）
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

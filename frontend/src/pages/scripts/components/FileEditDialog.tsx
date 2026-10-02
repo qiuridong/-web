@@ -147,7 +147,7 @@ export function FileEditDialog({
       <DialogContent className="flex max-h-[90vh] max-w-3xl flex-col gap-0 p-0">
         <DialogHeader className="border-b border-border px-6 py-4">
           <DialogTitle className="flex items-center gap-2 text-base">
-            <FileCode2 className="size-4 text-primary" strokeWidth={1.75} />
+            <FileCode2 className="size-4 text-primary" />
             {readOnly ? '查看' : '编辑'} <code className="font-mono text-sm">{path}</code>
           </DialogTitle>
           <DialogDescription className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -164,12 +164,12 @@ export function FileEditDialog({
             </span>
             {meta?.mtime ? (
               <span className="flex items-center gap-1">
-                <Clock className="size-3" strokeWidth={1.75} />
+                <Clock className="size-3" />
                 <span className="text-muted-foreground/60">改于</span>
                 <span title={meta.mtime}>{formatRelative(meta.mtime)}</span>
               </span>
             ) : null}
-            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs uppercase text-muted-foreground">
               {language}
             </span>
           </DialogDescription>
@@ -180,7 +180,7 @@ export function FileEditDialog({
           {isLoading ? (
             <div className="flex h-full min-h-[320px] items-center justify-center">
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="size-4 animate-spin" strokeWidth={1.75} />
+                <Loader2 className="size-4 animate-spin" />
                 正在加载文件...
               </div>
             </div>
@@ -210,7 +210,7 @@ export function FileEditDialog({
                 language={language}
                 readOnly={readOnly}
                 onSave={readOnly ? undefined : handleSave}
-              />
+ />
             </Suspense>
           )}
         </div>
@@ -221,18 +221,17 @@ export function FileEditDialog({
             <div className="flex items-start gap-2">
               <AlertCircle
                 className="mt-0.5 size-4 shrink-0 text-danger"
-                strokeWidth={1.75}
-              />
+ />
               <div className="min-w-0 flex-1 space-y-1">
                 <p className="text-sm font-medium text-foreground">
                   保存失败:{saveError.msg}
                 </p>
                 {dryRunStderr ? (
-                  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded bg-background/50 p-2 font-mono text-[10px] text-muted-foreground">
+                  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded bg-background/50 p-2 font-mono text-xs text-muted-foreground">
                     {dryRunStderr}
                   </pre>
                 ) : null}
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   请改正后再次保存。Dialog 不会自动关闭。
                 </p>
               </div>
@@ -242,7 +241,7 @@ export function FileEditDialog({
                 onClick={() => setSaveError(null)}
                 aria-label="关闭错误提示"
               >
-                <X className="size-4" strokeWidth={1.75} />
+                <X className="size-4" />
               </button>
             </div>
           </div>
@@ -258,7 +257,7 @@ export function FileEditDialog({
                 checked={autoDryRun}
                 onCheckedChange={(v) => setAutoDryRun(!!v)}
                 disabled={isSaving}
-              />
+ />
               <span>
                 保存前自动 dry-run
                 <span className="ml-1 text-muted-foreground/70">(推荐,30 秒超时)</span>
@@ -267,10 +266,13 @@ export function FileEditDialog({
           )}
           <div className="flex items-center gap-2">
             {isDirty ? (
-              <span className="text-[11px] text-warning">● 未保存</span>
+              <span className="inline-flex items-center gap-1.5 text-xs text-warning">
+                <span className="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden />
+                未保存
+              </span>
             ) : !readOnly && loadedContent !== undefined ? (
-              <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                <CheckCircle2 className="size-3" strokeWidth={1.75} />
+              <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                <CheckCircle2 className="size-3" />
                 无变化
               </span>
             ) : null}
@@ -291,12 +293,12 @@ export function FileEditDialog({
               >
                 {isSaving ? (
                   <>
-                    <Loader2 className="mr-1.5 size-4 animate-spin" strokeWidth={1.75} />
+                    <Loader2 className="mr-1.5 size-4 animate-spin" />
                     {autoDryRun ? '正在 dry-run...' : '保存中...'}
                   </>
                 ) : (
                   <>
-                    <Save className="mr-1.5 size-4" strokeWidth={1.75} />
+                    <Save className="mr-1.5 size-4" />
                     保存
                   </>
                 )}

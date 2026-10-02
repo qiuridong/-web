@@ -36,18 +36,29 @@ export type RunStatus =
   | 'timeout'
   | 'cancelled';
 
-export type RunTriggerType = 'manual' | 'scheduled' | 'retry' | 'api';
+export type RunTriggerType =
+  | 'manual'
+  | 'scheduled'
+  | 'retry'
+  | 'api'
+  // 接力:主实例所在节点掉线,由备用实例代为执行(2026-08-08)
+  | 'relay';
 
 export interface RunListItem {
   id: number;
   instance_id: number;
-  /** 后端列表响应中常带,详情也带 */
+  /** 实例 / 脚本名称(2026-10 起列表与详情都带);旧后端缺省时回退到 slug / #id */
+  instance_name?: string | null;
+  script_name?: string | null;
+  /** @deprecated 后端从未提供嵌套对象,保留类型仅为兼容旧调用 */
   instance?: { id?: number; name?: string };
   script_slug: string;
+  /** @deprecated 同上 */
   script?: { slug?: string; name?: string };
   trigger_type: RunTriggerType;
   trigger_user_id?: number | null;
   status: RunStatus;
+  cancel_requested_at?: string | null;
   exit_code?: number | null;
   result_message?: string | null;
   started_at: string;
@@ -57,6 +68,9 @@ export interface RunListItem {
 }
 
 export interface RunDetail extends RunListItem {
+  /** 后端已把 result_data_json 反序列化成对象返回 */
+  result_data?: Record<string, unknown> | null;
+  /** @deprecated 后端详情不返回原始 JSON 字符串,保留类型兼容 */
   result_data_json?: string | null;
   stdout?: string | null;
   stderr?: string | null;
@@ -66,6 +80,7 @@ export interface RunDetail extends RunListItem {
 }
 
 export interface RunsFilter {
+  node_id?: number;
   instance_id?: number;
   script_slug?: string;
   status?: RunStatus;
@@ -94,25 +109,11 @@ function unwrapList<T>(raw: unknown): T[] {
   return [];
 }
 
-function buildListPath(filter: RunsFilter): string {
-  const search = new URLSearchParams();
-  if (filter.instance_id !== undefined) search.set('instance_id', String(filter.instance_id));
-  if (filter.script_slug) search.set('script_slug', filter.script_slug);
-  if (filter.status) search.set('status', filter.status);
-  if (filter.trigger_type) search.set('trigger_type', filter.trigger_type);
-  if (filter.started_after) search.set('started_after', filter.started_after);
-  if (filter.started_before) search.set('started_before', filter.started_before);
-  if (filter.order) search.set('order', filter.order);
-  if (filter.page) search.set('page', String(filter.page));
-  if (filter.page_size) search.set('page_size', String(filter.page_size));
-  if (filter.limit) search.set('limit', String(filter.limit));
-  const qs = search.toString();
-  return qs ? `/api/v1/runs?${qs}` : '/api/v1/runs';
-}
-
 async function fetchRuns(filter: RunsFilter, signal?: AbortSignal): Promise<RunListItem[]> {
-  const path = buildListPath(filter);
-  const { data, error, response } = await apiClient.GET(path as never, { signal } as never);
+  const { limit, ...query } = filter;
+  const { data, error, response } = await apiClient.GET('/api/v1/runs', {
+    params: { query: { ...query, page_size: query.page_size ?? limit } }, signal,
+  });
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
       status: response?.status,
@@ -124,8 +125,8 @@ async function fetchRuns(filter: RunsFilter, signal?: AbortSignal): Promise<RunL
 
 async function fetchRun(id: number, signal?: AbortSignal): Promise<RunDetail> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/runs/${id}` as never,
-    { signal } as never,
+    '/api/v1/runs/{run_id}',
+    { params: { path: { run_id: id } }, signal, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -138,8 +139,8 @@ async function fetchRun(id: number, signal?: AbortSignal): Promise<RunDetail> {
 
 async function postCancel(id: number): Promise<void> {
   const { error, response } = await apiClient.POST(
-    `/api/v1/runs/${id}/cancel` as never,
-    {} as never,
+    '/api/v1/runs/{run_id}/cancel',
+    { params: { path: { run_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -151,8 +152,8 @@ async function postCancel(id: number): Promise<void> {
 
 async function deleteCleanup(payload: CleanupPayload): Promise<{ deleted: number }> {
   const { data, error, response } = await apiClient.DELETE(
-    '/api/v1/runs/cleanup' as never,
-    { body: payload } as never,
+    '/api/v1/runs/cleanup',
+    { body: payload },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -171,6 +172,15 @@ export const runsQueryKeys = {
   detail: (id: number) => ['runs', 'detail', id] as const,
 };
 
+function isActiveRun(status?: RunStatus): boolean {
+  return status === 'pending' || status === 'running';
+}
+
+function isFinalRun(status?: RunStatus): boolean {
+  return status === 'success' || status === 'failure' || status === 'error'
+    || status === 'timeout' || status === 'cancelled';
+}
+
 // ====================== Hooks ======================
 
 export function useRuns(
@@ -182,6 +192,8 @@ export function useRuns(
     queryFn: ({ signal }) => fetchRuns(filter, signal),
     enabled,
     staleTime: 10_000,
+    refetchInterval: (query) => query.state.data?.some((run) => isActiveRun(run.status)) ? 3_000 : false,
+    refetchIntervalInBackground: false,
   });
 }
 
@@ -191,6 +203,8 @@ export function useRun(id: number | undefined): UseQueryResult<RunDetail, Error>
     queryFn: ({ signal }) => fetchRun(id as number, signal),
     enabled: id !== undefined && id > 0,
     staleTime: 5_000,
+    refetchInterval: (query) => isActiveRun(query.state.data?.status) ? 3_000 : false,
+    refetchIntervalInBackground: false,
   });
 }
 
@@ -277,6 +291,7 @@ export function useLogStream(
   runId: number | undefined,
   options: UseLogStreamOptions = {},
 ): UseLogStreamReturn {
+  const qc = useQueryClient();
   const {
     auto = true,
     maxBufferLines = 5000,
@@ -290,6 +305,9 @@ export function useLogStream(
   const [lines, setLines] = useState<LogLine[]>([]);
   const [status, setStatus] = useState<LogStreamStatus | null>(null);
   const [state, setState] = useState<LogStreamState>('connecting');
+  const [streamRunId, setStreamRunId] = useState(runId);
+  const requestedRunRef = useRef(runId);
+  requestedRunRef.current = runId;
 
   const abortRef = useRef<AbortController | null>(null);
   const pausedRef = useRef<boolean>(!auto);
@@ -348,13 +366,45 @@ export function useLogStream(
   }, []);
 
   useEffect(() => {
-    if (runId === undefined || runId <= 0) return;
-    if (!auto) return; // 调用方手动 resume
+    // A different run is a different original log; neither displayed nor paused lines carry over.
+    setStreamRunId(runId);
+    setLines([]);
+    setStatus(null);
+    pendingRef.current = [];
+    pausedRef.current = !auto;
+    if (runId === undefined || runId <= 0) {
+      setState('closed');
+      return;
+    }
+    if (!auto) {
+      setState('paused');
+      return;
+    }
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     pausedRef.current = false;
     setState('connecting');
+    const isCurrent = () => !ctrl.signal.aborted && abortRef.current === ctrl && requestedRunRef.current === runId;
+    let finished = false;
+    const refreshFinishedRun = () => {
+      if (finished) return;
+      finished = true;
+      // Final status and end often arrive together. Refresh each cache once, not on log lines/pings.
+      void qc.invalidateQueries({ queryKey: runsQueryKeys.all });
+      void qc.invalidateQueries({ queryKey: ['instances'] });
+      void qc.invalidateQueries({ queryKey: ['dashboard'] });
+    };
+    const receiveLine = (stream: LogLine['stream'], data: string) => {
+      const line: LogLine = { stream, line: data, ts: Date.now() };
+      if (pausedRef.current) {
+        pendingRef.current = [...pendingRef.current, line].slice(-maxBufferLines);
+      } else {
+        pushLine(line);
+        if (stream === 'stdout') cbRef.current.onStdout?.(data);
+        else cbRef.current.onStderr?.(data);
+      }
+    };
 
     fetchEventSource(`/api/v1/runs/${runId}/logs/stream`, {
       signal: ctrl.signal,
@@ -365,40 +415,30 @@ export function useLogStream(
       },
       openWhenHidden: true,
       onopen: async (resp) => {
+        if (!isCurrent()) return;
         if (resp.ok) {
           setState('open');
           return;
         }
         setState('error');
         const msg = `SSE 连接失败 (HTTP ${resp.status})`;
-        cbRef.current.onError?.(new Error(msg));
         throw new Error(msg);
       },
       onmessage: (ev) => {
-        const line: LogLine = { stream: 'stdout', line: ev.data, ts: Date.now() };
+        if (!isCurrent()) return;
         switch (ev.event) {
           case 'stdout':
-            line.stream = 'stdout';
-            if (pausedRef.current) {
-              pendingRef.current.push(line);
-            } else {
-              pushLine(line);
-              cbRef.current.onStdout?.(ev.data);
-            }
+            receiveLine('stdout', ev.data);
             break;
           case 'stderr':
-            line.stream = 'stderr';
-            if (pausedRef.current) {
-              pendingRef.current.push(line);
-            } else {
-              pushLine(line);
-              cbRef.current.onStderr?.(ev.data);
-            }
+            receiveLine('stderr', ev.data);
             break;
           case 'status':
             try {
-              const s = JSON.parse(ev.data) as LogStreamStatus;
+              const s = JSON.parse(ev.data) as LogStreamStatus | null;
+              if (!s || (!isActiveRun(s.status) && !isFinalRun(s.status))) break;
               setStatus(s);
+              if (isFinalRun(s.status)) refreshFinishedRun();
               cbRef.current.onStatus?.(s);
             } catch {
               // 容错:无法解析就忽略
@@ -408,30 +448,39 @@ export function useLogStream(
             // keep-alive,不处理
             break;
           case 'end':
+            if (ev.data === 'slow_consumer') {
+              setState('error');
+              cbRef.current.onError?.(new Error('日志读取落后，连接已关闭。重新打开执行详情可补读已保存日志。'));
+              ctrl.abort();
+              if (abortRef.current === ctrl) abortRef.current = null;
+              break;
+            }
+            refreshFinishedRun();
             cbRef.current.onEnd?.();
             ctrl.abort();
+            if (abortRef.current === ctrl) abortRef.current = null;
             setState('closed');
             break;
           default:
             // 兼容服务端发送默认 message(无 event 字段)
             if (!ev.event) {
-              if (pausedRef.current) {
-                pendingRef.current.push(line);
-              } else {
-                pushLine(line);
-                cbRef.current.onStdout?.(ev.data);
-              }
+              receiveLine('stdout', ev.data);
             }
             break;
         }
       },
       onerror: (err) => {
+        if (!isCurrent()) throw err;
         setState('error');
         cbRef.current.onError?.(err);
+        ctrl.abort();
+        if (abortRef.current === ctrl) abortRef.current = null;
         // 不抛 → fetchEventSource 会自动重连;抛 → 终止
         throw err;
       },
       onclose: () => {
+        if (!isCurrent()) return;
+        if (abortRef.current === ctrl) abortRef.current = null;
         setState((s) => (s === 'error' ? 'error' : 'closed'));
       },
     }).catch(() => {
@@ -440,9 +489,16 @@ export function useLogStream(
 
     return () => {
       ctrl.abort();
-      abortRef.current = null;
+      if (abortRef.current === ctrl) abortRef.current = null;
     };
-  }, [runId, auto, maxBufferLines, pushLine]);
+  }, [runId, auto, maxBufferLines, pushLine, qc]);
 
-  return { lines, status, state, pause, resume, close, clear };
+  // Do not expose the previous run's original text during the render before effect cleanup.
+  const current = streamRunId === runId;
+  return {
+    lines: current ? lines : [],
+    status: current ? status : null,
+    state: current ? state : (runId && runId > 0 ? 'connecting' : 'closed'),
+    pause, resume, close, clear,
+  };
 }

@@ -38,7 +38,7 @@ export function RouteErrorBoundary() {
       )}
     >
       <div className="mx-auto w-full max-w-xl text-center">
-        <div className="mx-auto mb-5 flex size-14 items-center justify-center rounded-full bg-destructive/10 text-destructive">
+        <div className="mx-auto mb-5 flex size-14 items-center justify-center rounded-2xl bg-danger/10 text-danger ring-1 ring-danger/15">
           <AlertTriangle size={28} strokeWidth={1.75} />
         </div>
 
@@ -46,11 +46,11 @@ export function RouteErrorBoundary() {
         <p className="mt-2 text-sm text-muted-foreground">{message}</p>
 
         {detail ? (
-          <details className="mt-6 rounded-lg border border-border bg-muted/30 p-4 text-left">
+          <details className="mt-6 rounded-2xl border border-border bg-card p-4 text-left shadow-sm">
             <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
               错误详情(开发者请将以下信息提供给维护者)
             </summary>
-            <pre className="mt-3 overflow-auto whitespace-pre-wrap break-all text-[11px] leading-relaxed text-muted-foreground">
+            <pre className="mt-3 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-[#0d1017] p-3 font-mono text-xs leading-relaxed text-[#d7dcea]">
               {detail}
             </pre>
           </details>
@@ -58,15 +58,15 @@ export function RouteErrorBoundary() {
 
         <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
           <Button variant="outline" size="sm" onClick={() => window.location.reload()}>
-            <RotateCw size={14} strokeWidth={1.75} className="mr-1.5" />
+            <RotateCw />
             刷新页面
           </Button>
           <Button variant="outline" size="sm" onClick={() => navigate(-1)}>
-            <ArrowLeft size={14} strokeWidth={1.75} className="mr-1.5" />
+            <ArrowLeft />
             返回上一页
           </Button>
           <Button size="sm" onClick={() => navigate('/dashboard')}>
-            <Home size={14} strokeWidth={1.75} className="mr-1.5" />
+            <Home />
             回首页
           </Button>
         </div>

@@ -18,6 +18,7 @@ import createClient, { type Middleware } from 'openapi-fetch';
 import { toast } from 'sonner';
 
 import { formatError, isServerError, isUnauthorized } from '@/lib/error';
+import type { paths } from './schema';
 
 // TODO: 后端生成 schema.d.ts 后,把 any 换成 paths
 // import type { paths } from './schema';
@@ -50,11 +51,13 @@ const csrfMiddleware: Middleware = {
 const errorMiddleware: Middleware = {
   async onResponse({ response }) {
     if (response.ok) return response;
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 401) {
       window.dispatchEvent(
         new CustomEvent('app:unauthorized', { detail: { status: response.status } }),
       );
       // 不 toast 401(用户体验:静默跳登录),只在 5xx 提示
+    } else if (response.status === 403) {
+      toast.error('当前账户没有执行此操作的权限');
     } else if (response.status >= 500) {
       try {
         // 尝试读取后端 detail,避免 body lock 影响后续 .json()
@@ -107,7 +110,7 @@ const errorMiddleware: Middleware = {
 };
 
 // TODO: schema.d.ts 生成后改为 createClient<paths>
-export const apiClient = createClient<any>({
+export const apiClient = createClient<paths>({
   baseUrl,
   credentials: 'include',
   headers: {

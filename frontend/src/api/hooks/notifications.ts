@@ -29,7 +29,9 @@ export interface NotificationChannel {
   id: number;
   name: string;
   type: string; // 'apprise' v1 only
-  /** GET 时脱敏(scheme://***\/***);POST/PATCH 时传明文 */
+  /** 列表/详情返回的脱敏地址(scheme://***\/***);明文只在 POST/PATCH 里出现 */
+  apprise_url_masked?: string | null;
+  /** 旧响应兼容:新后端不再返回明文字段 */
   apprise_url?: string | null;
   enabled: boolean;
   description?: string | null;
@@ -68,7 +70,20 @@ export interface ChannelTestResult {
 }
 
 export type NotificationScope = 'global' | 'script' | 'instance';
-export type NotificationEvent = 'success' | 'failure' | 'error' | 'timeout' | 'any' | 'node_offline';
+export type NotificationEvent =
+  | 'success'
+  | 'failure'
+  | 'error'
+  | 'timeout'
+  | 'any'
+  | 'node_offline'
+  | 'node_recovered'
+  | 'node_resource'
+  | 'node_normal'
+  | 'node_metrics'
+  | 'node_metrics_ok'
+  // 实例接力已启动(主节点掉线 → 备用实例代班);仅 scope=global 有意义
+  | 'relay_activated';
 
 export interface NotificationRule {
   id: number;
@@ -140,17 +155,6 @@ function unwrapList<T>(raw: unknown): T[] {
   return [];
 }
 
-function buildQs(filter: Record<string, unknown>): string {
-  const search = new URLSearchParams();
-  for (const [k, v] of Object.entries(filter)) {
-    if (v !== undefined && v !== null && v !== '') {
-      search.set(k, String(v));
-    }
-  }
-  const qs = search.toString();
-  return qs ? `?${qs}` : '';
-}
-
 // ====================== Channel API ======================
 
 async function fetchChannels(
@@ -158,8 +162,8 @@ async function fetchChannels(
   signal?: AbortSignal,
 ): Promise<NotificationChannel[]> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/notifications/channels${buildQs(filter as Record<string, unknown>)}` as never,
-    { signal } as never,
+    '/api/v1/notifications/channels',
+    { signal },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -167,13 +171,14 @@ async function fetchChannels(
       detail: error,
     });
   }
-  return unwrapList<NotificationChannel>(data);
+  const channels = unwrapList<NotificationChannel>(data);
+  return filter.enabled === undefined ? channels : channels.filter((channel) => channel.enabled === filter.enabled);
 }
 
 async function fetchChannel(id: number, signal?: AbortSignal): Promise<NotificationChannel> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/notifications/channels/${id}` as never,
-    { signal } as never,
+    '/api/v1/notifications/channels/{channel_id}',
+    { params: { path: { channel_id: id } }, signal, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -186,8 +191,8 @@ async function fetchChannel(id: number, signal?: AbortSignal): Promise<Notificat
 
 async function postChannel(payload: ChannelCreatePayload): Promise<NotificationChannel> {
   const { data, error, response } = await apiClient.POST(
-    '/api/v1/notifications/channels' as never,
-    { body: payload } as never,
+    '/api/v1/notifications/channels',
+    { body: { ...payload, type: payload.type ?? 'apprise', enabled: payload.enabled ?? true } },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -203,8 +208,8 @@ async function patchChannel(
   payload: ChannelUpdatePayload,
 ): Promise<NotificationChannel> {
   const { data, error, response } = await apiClient.PATCH(
-    `/api/v1/notifications/channels/${id}` as never,
-    { body: payload } as never,
+    '/api/v1/notifications/channels/{channel_id}',
+    { params: { path: { channel_id: id } }, body: payload, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -217,8 +222,8 @@ async function patchChannel(
 
 async function deleteChannelApi(id: number): Promise<void> {
   const { error, response } = await apiClient.DELETE(
-    `/api/v1/notifications/channels/${id}` as never,
-    {} as never,
+    '/api/v1/notifications/channels/{channel_id}',
+    { params: { path: { channel_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -233,8 +238,8 @@ async function postTestChannel(
   payload: ChannelTestPayload = {},
 ): Promise<ChannelTestResult> {
   const { data, error, response } = await apiClient.POST(
-    `/api/v1/notifications/channels/${id}/test` as never,
-    { body: payload } as never,
+    '/api/v1/notifications/channels/{channel_id}/test',
+    { params: { path: { channel_id: id } }, body: payload, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -249,8 +254,8 @@ async function postTestChannel(
 
 async function fetchRules(filter: RulesFilter, signal?: AbortSignal): Promise<NotificationRule[]> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/notifications/rules${buildQs(filter as Record<string, unknown>)}` as never,
-    { signal } as never,
+    '/api/v1/notifications/rules',
+    { params: { query: filter }, signal },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -263,8 +268,8 @@ async function fetchRules(filter: RulesFilter, signal?: AbortSignal): Promise<No
 
 async function fetchRule(id: number, signal?: AbortSignal): Promise<NotificationRule> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/notifications/rules/${id}` as never,
-    { signal } as never,
+    '/api/v1/notifications/rules/{rule_id}',
+    { params: { path: { rule_id: id } }, signal, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -277,8 +282,8 @@ async function fetchRule(id: number, signal?: AbortSignal): Promise<Notification
 
 async function postRule(payload: RuleCreatePayload): Promise<NotificationRule> {
   const { data, error, response } = await apiClient.POST(
-    '/api/v1/notifications/rules' as never,
-    { body: payload } as never,
+    '/api/v1/notifications/rules',
+    { body: { ...payload, min_interval_sec: payload.min_interval_sec ?? 0, enabled: payload.enabled ?? true } },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -291,8 +296,8 @@ async function postRule(payload: RuleCreatePayload): Promise<NotificationRule> {
 
 async function patchRule(id: number, payload: RuleUpdatePayload): Promise<NotificationRule> {
   const { data, error, response } = await apiClient.PATCH(
-    `/api/v1/notifications/rules/${id}` as never,
-    { body: payload } as never,
+    '/api/v1/notifications/rules/{rule_id}',
+    { params: { path: { rule_id: id } }, body: payload, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -305,8 +310,8 @@ async function patchRule(id: number, payload: RuleUpdatePayload): Promise<Notifi
 
 async function deleteRuleApi(id: number): Promise<void> {
   const { error, response } = await apiClient.DELETE(
-    `/api/v1/notifications/rules/${id}` as never,
-    {} as never,
+    '/api/v1/notifications/rules/{rule_id}',
+    { params: { path: { rule_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -318,8 +323,8 @@ async function deleteRuleApi(id: number): Promise<void> {
 
 async function postPreviewRule(id: number): Promise<RulePreviewResult> {
   const { data, error, response } = await apiClient.POST(
-    `/api/v1/notifications/rules/${id}/preview` as never,
-    {} as never,
+    '/api/v1/notifications/rules/{rule_id}/preview',
+    { params: { path: { rule_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {

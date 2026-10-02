@@ -10,7 +10,7 @@
  *     mode="create" | "edit"
  *     script={script}                   // 提供 fields_schema / slug / default_cron / default_timeout_sec
  *     instance={instance | undefined}    // edit 时提供
- *   />
+ * />
  *
  * 行为:
  *   - 顶部:实例元信息(name / description / cron_expr / timeout_sec / max_retries / retry_interval_sec)
@@ -20,6 +20,7 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { useNodes } from '@/api/hooks/nodes';
+import { useInstances } from '@/api/hooks/instances';
 
 import {
   Sheet,
@@ -63,6 +64,10 @@ interface MetaFields {
   retry_interval_sec?: string;
   /** MVP-1:节点 ID(form 用 string 方便 Select,提交时转 number) */
   node_id?: string;
+  /** 接力:开关 */
+  relay_enabled?: boolean;
+  /** 接力:备用实例 ID(''= 未选) */
+  relay_target_instance_id?: string;
 }
 
 export function InstanceFormSheet({
@@ -97,6 +102,11 @@ export function InstanceFormSheet({
           ? String(instance.retry_interval_sec)
           : '60',
       node_id: String(instance?.node_id ?? 1),
+      relay_enabled: instance?.relay_enabled ?? false,
+      relay_target_instance_id:
+        instance?.relay_target_instance_id != null
+          ? String(instance.relay_target_instance_id)
+          : '',
     }),
     [instance, script.default_cron, script.default_timeout_sec],
   );
@@ -122,6 +132,13 @@ export function InstanceFormSheet({
 
     const nodeIdNum = meta.node_id ? Number(meta.node_id) : 1;
 
+    // 接力:开关关掉时一并清空备用实例,避免留下"关了但仍指着某实例"的半配置
+    const relayEnabled = Boolean(meta.relay_enabled);
+    const relayTargetNum =
+      relayEnabled && meta.relay_target_instance_id
+        ? Number(meta.relay_target_instance_id)
+        : null;
+
     if (isEdit && instance) {
       const payload: InstanceUpdatePayload = {
         name: meta.name,
@@ -132,6 +149,9 @@ export function InstanceFormSheet({
         retry_interval_sec: Number.isFinite(retryIntervalNum) ? retryIntervalNum : 60,
         config,
         node_id: Number.isFinite(nodeIdNum) ? nodeIdNum : 1,
+        relay_enabled: relayEnabled,
+        // 显式传 null 让后端清空(后端用 model_fields_set 区分未提交/清空)
+        relay_target_instance_id: relayTargetNum,
       };
       await update.mutateAsync({ id: instance.id, payload, scriptSlug: script.slug });
     } else {
@@ -145,6 +165,10 @@ export function InstanceFormSheet({
         retry_interval_sec: Number.isFinite(retryIntervalNum) ? retryIntervalNum : 60,
         config,
         node_id: Number.isFinite(nodeIdNum) ? nodeIdNum : 1,
+        relay_enabled: relayEnabled,
+        ...(relayTargetNum != null
+          ? { relay_target_instance_id: relayTargetNum }
+          : {}),
       };
       await create.mutateAsync(payload);
     }
@@ -197,7 +221,7 @@ export function InstanceFormSheet({
                     placeholder="如 B站-主号"
                     required
                     className="h-10"
-                  />
+ />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="meta-desc">备注</Label>
@@ -207,7 +231,7 @@ export function InstanceFormSheet({
                     value={meta.description ?? ''}
                     onChange={(e) => patchMeta({ description: e.target.value })}
                     placeholder="可选,自己看的备注"
-                  />
+ />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="meta-cron">cron 表达式</Label>
@@ -216,12 +240,21 @@ export function InstanceFormSheet({
                     value={meta.cron_expr ?? ''}
                     onChange={(v) => patchMeta({ cron_expr: v })}
                     placeholder={script.default_cron ?? '例如 0 9 * * *'}
-                  />
+ />
                 </div>
                 <NodeSelect
                   value={meta.node_id ?? '1'}
                   onChange={(v) => patchMeta({ node_id: v })}
-                />
+ />
+                <RelaySection
+                  scriptSlug={script.slug}
+                  currentInstanceId={instance?.id}
+                  currentNodeId={Number(meta.node_id ?? '1')}
+                  enabled={Boolean(meta.relay_enabled)}
+                  targetId={meta.relay_target_instance_id ?? ''}
+                  onEnabledChange={(v) => patchMeta({ relay_enabled: v })}
+                  onTargetChange={(v) => patchMeta({ relay_target_instance_id: v })}
+ />
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="space-y-1.5">
                     <Label htmlFor="meta-timeout">超时(秒)</Label>
@@ -238,7 +271,7 @@ export function InstanceFormSheet({
                           : '300'
                       }
                       className="h-10 tabular-nums"
-                    />
+ />
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="meta-retries">失败重试次数</Label>
@@ -250,7 +283,7 @@ export function InstanceFormSheet({
                       value={meta.max_retries ?? '0'}
                       onChange={(e) => patchMeta({ max_retries: e.target.value })}
                       className="h-10 tabular-nums"
-                    />
+ />
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="meta-retry-interval">首次重试等待(秒)</Label>
@@ -264,7 +297,7 @@ export function InstanceFormSheet({
                         patchMeta({ retry_interval_sec: e.target.value })
                       }
                       className="h-10 tabular-nums"
-                    />
+ />
                   </div>
                 </div>
                 <p className="text-xs text-muted-foreground">
@@ -272,7 +305,7 @@ export function InstanceFormSheet({
                 </p>
               </div>
             }
-          />
+ />
         </div>
       </SheetContent>
     </Sheet>
@@ -320,6 +353,120 @@ function NodeSelect({
       <p className="text-xs text-muted-foreground">
         本地节点(local)= 主面板自身,无 Chrome 等 selenium 环境;远程节点(如 vps-jm)需在 /nodes 页注册 + 部署 agent。
       </p>
+    </div>
+  );
+}
+
+/** ============ 接力(故障转移)============
+ * 2026-08-08:本实例所在节点掉线 / 被禁用时,把执行交给**另一个节点上的备用实例**。
+ * 备用实例是完全独立的实例(自己的 cookie / 账密),平时可保持禁用 —— 接力时被临时
+ * 唤醒,主节点恢复后自动回到禁用态。
+ *
+ * 只列同脚本、不同节点、非自身的实例(与后端校验规则一致)。
+ */
+function RelaySection({
+  scriptSlug,
+  currentInstanceId,
+  currentNodeId,
+  enabled,
+  targetId,
+  onEnabledChange,
+  onTargetChange,
+}: {
+  scriptSlug: string;
+  currentInstanceId?: number;
+  currentNodeId: number;
+  enabled: boolean;
+  targetId: string;
+  onEnabledChange: (v: boolean) => void;
+  onTargetChange: (v: string) => void;
+}) {
+  const { data, isLoading } = useInstances({ script_slug: scriptSlug });
+  const { data: nodesData } = useNodes();
+
+  const nodeLabel = useMemo(() => {
+    const map = new Map<number, string>();
+    (nodesData?.items ?? []).forEach((n) => {
+      map.set(n.id, n.is_local ? `${n.name || n.slug} (本地)` : n.name || n.slug);
+    });
+    return map;
+  }, [nodesData]);
+
+  // 候选:同脚本 + 不是自己 + 不在同一节点(与后端 validate_relay_target 同规则)
+  const candidates = useMemo(
+    () =>
+      (data ?? []).filter(
+        (i) =>
+          i.id !== currentInstanceId &&
+          (i.node_id ?? 1) !== (currentNodeId || 1) &&
+          // 备用实例自己不能再指备用(后端禁止接力链)
+          i.relay_target_instance_id == null,
+      ),
+    [data, currentInstanceId, currentNodeId],
+  );
+
+  const selectedMissing =
+    enabled && targetId !== '' && !candidates.some((c) => String(c.id) === targetId);
+
+  return (
+    <div className="space-y-2.5 rounded-lg border border-border bg-surface-2/60 p-3.5">
+      <label className="flex cursor-pointer items-start gap-2.5">
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={(e) => onEnabledChange(e.target.checked)}
+          className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer rounded border-input accent-primary"
+ />
+        <span className="min-w-0 space-y-0.5">
+          <span className="block text-sm font-medium text-foreground">
+            节点掉线时接力到备用实例
+          </span>
+          <span className="block text-xs text-muted-foreground">
+            本实例所在节点掉线或被禁用时,自动改由另一节点上的备用实例执行(备用实例跑
+            它自己的配置)。主节点恢复后自动交还。
+          </span>
+        </span>
+      </label>
+
+      {enabled && (
+        <div className="space-y-1.5 pl-6">
+          <Label htmlFor="meta-relay-target">
+            备用实例
+            <span className="ml-0.5 text-danger">*</span>
+          </Label>
+          <select
+            id="meta-relay-target"
+            value={targetId}
+            onChange={(e) => onTargetChange(e.target.value)}
+            className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={isLoading}
+          >
+            <option value="">{isLoading ? '加载实例中…' : '请选择…'}</option>
+            {candidates.map((i) => (
+              <option key={i.id} value={String(i.id)}>
+                {i.name} · {nodeLabel.get(i.node_id ?? 1) ?? `节点 ${i.node_id ?? 1}`}
+                {i.enabled ? '' : '(禁用中)'}
+              </option>
+            ))}
+          </select>
+          {!isLoading && candidates.length === 0 && (
+            <p className="text-xs text-warning">
+              没有可用的备用实例 —— 请先在**另一个节点**上为本脚本创建一个实例
+              (填该节点上抓到的凭证),它可以保持禁用状态。
+            </p>
+          )}
+          {selectedMissing && (
+            <p className="text-xs text-warning">
+              当前选中的备用实例已不在候选列表(可能被删除,或与本实例改到了同一节点),
+              请重新选择。
+            </p>
+          )}
+          <p className="text-xs text-muted-foreground">
+            备用实例必须与本实例**同脚本、不同节点**。签到站点的 cookie 常与出口 IP
+            绑定,所以备用实例的凭证要用它自己那台机器抓的。
+          </p>
+        </div>
+      )}
     </div>
   );
 }

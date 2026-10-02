@@ -1,7 +1,7 @@
 /**
  * 脚本模板生成器 — 给开发者下载一个最小可跑的脚本骨架。
  *
- * 在 UploadScriptDialog 顶部"📥 下载模板项目"按钮触发,
+ * 在 UploadScriptDialog 顶部" 下载模板项目"按钮触发,
  * 前端用 jszip 动态拼装 zip(纯前端,无需后端 endpoint)。
  *
  * 模板内容刻意带详细中文注释,看了就能懂平台协议。
@@ -23,11 +23,11 @@ export const MANIFEST_TEMPLATE = `# ============================================
 #                    multiselect / multiline / cron / url / json
 # ====================================================================
 
-slug: my-script              # ⚠️ 改成你的 slug,必须与目录名一致
+slug: my-script              #  改成你的 slug,必须与目录名一致
 name: 我的签到脚本           # 显示名(中文 OK)
 version: 1.0.0
 description: |
-  ⚠️ 提交前 checklist:
+  提交前 checklist:
   - main.py 顶部的 "dry-run 短路" 段不能删(否则上传必失败 HTTP 422)
   - slug 改成与目录名一致
   - 至少改一次 version
@@ -40,7 +40,7 @@ author: your-name
 homepage: https://example.com
 
 # ============ 调度 ============
-default_cron: "0 1 * * *"    # UTC 1 点 = 北京 9 点,实例可覆盖
+default_cron: "0 9 * * *"    # 按面板配置的调度时区在 09:00 执行，实例可覆盖
 default_timeout_sec: 300     # 单次执行超时,5 分钟
 
 icon: icon.svg               # 可选,前端卡片图标
@@ -167,7 +167,7 @@ def run(config: dict, context: Any) -> RunResult:
     logger = context.logger
 
     # ============================================================
-    # ⚠️ dry-run 短路 — 不要删除这段!!
+    #  dry-run 短路 — 不要删除这段!!
     # ============================================================
     # 平台上传脚本时,会用 **空 config + run_id=0 + instance_id=0** 调一次 run()
     # 做"dry-run 自检",验证你的脚本能正常加载 + 执行 + 返 RunResult。

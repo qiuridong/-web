@@ -60,6 +60,32 @@ export interface InstanceListItem {
   total_successes: number;
   created_at?: string;
   updated_at?: string;
+  /** MVP-1 远程 agent:实例绑定的节点 ID(1=local) */
+  node_id?: number | null;
+
+  // ===== 接力 / 故障转移(2026-08-08)=====
+  /** 本实例作为**主**:所在节点掉线时允许接力到备用实例 */
+  relay_enabled?: boolean;
+  /** 备用实例 ID(同脚本、不同节点) */
+  relay_target_instance_id?: number | null;
+  /** 备用实例名(后端派生,省一次查询) */
+  relay_target_name?: string | null;
+  /** 本实例当前是否作为备用实例在**代班**(后端派生) */
+  relay_active?: boolean;
+  /** 代班开始时刻 */
+  relay_active_since?: string | null;
+  /** 代班是替哪个主实例 */
+  relay_source_instance_id?: number | null;
+  /** 代班替的主实例名(后端派生) */
+  relay_source_name?: string | null;
+  /** 最近 12 次执行(最新在前),列表接口提供 */
+  recent_runs?: InstanceRecentRun[];
+}
+
+export interface InstanceRecentRun {
+  id: number;
+  status: InstanceStatus;
+  started_at?: string | null;
 }
 
 export interface InstanceDetail extends InstanceListItem {
@@ -69,8 +95,6 @@ export interface InstanceDetail extends InstanceListItem {
   config: Record<string, unknown>;
   /** 标记哪些 secret 字段后端已存值(用于 SecretInput 占位文案) */
   _secret_set?: Record<string, boolean>;
-  /** MVP-1 远程 agent:实例绑定的节点 ID(1=local) */
-  node_id?: number | null;
 }
 
 export interface InstanceCreatePayload {
@@ -84,6 +108,10 @@ export interface InstanceCreatePayload {
   config: Record<string, unknown>;
   /** MVP-1 远程 agent:节点 ID,默认 1 = local */
   node_id?: number;
+  /** 接力:节点掉线时允许接力到备用实例(需同时给 relay_target_instance_id) */
+  relay_enabled?: boolean;
+  /** 接力:备用实例 ID(同脚本、不同节点) */
+  relay_target_instance_id?: number | null;
 }
 
 export interface InstanceUpdatePayload {
@@ -97,6 +125,11 @@ export interface InstanceUpdatePayload {
   config?: Record<string, unknown>;
   /** MVP-1:改节点(只改 DB,下次触发才生效) */
   node_id?: number;
+  enabled?: boolean;
+  /** 接力开关 */
+  relay_enabled?: boolean;
+  /** 接力备用实例;**显式传 null 表示清空**(后端用 fields_set 区分未提交/清空) */
+  relay_target_instance_id?: number | null;
 }
 
 export interface InstancePausePayload {
@@ -109,6 +142,7 @@ export interface InstanceTriggerResponse {
 }
 
 export interface InstancesFilter {
+  node_id?: number;
   script_slug?: string;
   enabled?: boolean;
   status?: InstanceStatus | string;
@@ -126,23 +160,13 @@ function unwrapList<T>(raw: unknown): T[] {
   return [];
 }
 
-function buildListPath(filter: InstancesFilter): string {
-  const search = new URLSearchParams();
-  if (filter.script_slug) search.set('script_slug', filter.script_slug);
-  if (filter.enabled !== undefined) search.set('enabled', String(filter.enabled));
-  if (filter.status) search.set('status', String(filter.status));
-  if (filter.page) search.set('page', String(filter.page));
-  if (filter.page_size) search.set('page_size', String(filter.page_size));
-  const qs = search.toString();
-  return qs ? `/api/v1/instances?${qs}` : '/api/v1/instances';
-}
-
 async function fetchInstances(
   filter: InstancesFilter,
   signal?: AbortSignal,
 ): Promise<InstanceListItem[]> {
-  const path = buildListPath(filter);
-  const { data, error, response } = await apiClient.GET(path as never, { signal } as never);
+  const { data, error, response } = await apiClient.GET('/api/v1/instances', {
+    params: { query: filter }, signal,
+  });
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
       status: response?.status,
@@ -154,8 +178,8 @@ async function fetchInstances(
 
 async function fetchInstance(id: number, signal?: AbortSignal): Promise<InstanceDetail> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/instances/${id}` as never,
-    { signal } as never,
+    '/api/v1/instances/{instance_id}',
+    { params: { path: { instance_id: id } }, signal, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -168,8 +192,13 @@ async function fetchInstance(id: number, signal?: AbortSignal): Promise<Instance
 
 async function postCreate(payload: InstanceCreatePayload): Promise<InstanceDetail> {
   const { data, error, response } = await apiClient.POST(
-    '/api/v1/instances' as never,
-    { body: payload } as never,
+    '/api/v1/instances',
+    { body: {
+      ...payload,
+      max_retries: payload.max_retries ?? 0,
+      retry_interval_sec: payload.retry_interval_sec ?? 60,
+      relay_enabled: payload.relay_enabled ?? false,
+    } },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -185,8 +214,8 @@ async function patchUpdate(
   payload: InstanceUpdatePayload,
 ): Promise<InstanceDetail> {
   const { data, error, response } = await apiClient.PATCH(
-    `/api/v1/instances/${id}` as never,
-    { body: payload } as never,
+    '/api/v1/instances/{instance_id}',
+    { params: { path: { instance_id: id } }, body: payload, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -199,8 +228,8 @@ async function patchUpdate(
 
 async function deleteInstance(id: number): Promise<void> {
   const { error, response } = await apiClient.DELETE(
-    `/api/v1/instances/${id}` as never,
-    {} as never,
+    '/api/v1/instances/{instance_id}',
+    { params: { path: { instance_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -212,8 +241,8 @@ async function deleteInstance(id: number): Promise<void> {
 
 async function postEnable(id: number): Promise<void> {
   const { error, response } = await apiClient.POST(
-    `/api/v1/instances/${id}/enable` as never,
-    {} as never,
+    '/api/v1/instances/{instance_id}/enable',
+    { params: { path: { instance_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -225,8 +254,8 @@ async function postEnable(id: number): Promise<void> {
 
 async function postDisable(id: number): Promise<void> {
   const { error, response } = await apiClient.POST(
-    `/api/v1/instances/${id}/disable` as never,
-    {} as never,
+    '/api/v1/instances/{instance_id}/disable',
+    { params: { path: { instance_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -238,8 +267,8 @@ async function postDisable(id: number): Promise<void> {
 
 async function postPause(id: number, payload: InstancePausePayload): Promise<void> {
   const { error, response } = await apiClient.POST(
-    `/api/v1/instances/${id}/pause` as never,
-    { body: payload } as never,
+    '/api/v1/instances/{instance_id}/pause',
+    { params: { path: { instance_id: id } }, body: payload, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -251,8 +280,8 @@ async function postPause(id: number, payload: InstancePausePayload): Promise<voi
 
 async function postResume(id: number): Promise<void> {
   const { error, response } = await apiClient.POST(
-    `/api/v1/instances/${id}/resume` as never,
-    {} as never,
+    '/api/v1/instances/{instance_id}/resume',
+    { params: { path: { instance_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -264,8 +293,8 @@ async function postResume(id: number): Promise<void> {
 
 async function postRun(id: number): Promise<InstanceTriggerResponse> {
   const { data, error, response } = await apiClient.POST(
-    `/api/v1/instances/${id}/run` as never,
-    {} as never,
+    '/api/v1/instances/{instance_id}/run',
+    { params: { path: { instance_id: id } }, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {

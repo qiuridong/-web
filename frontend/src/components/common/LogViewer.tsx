@@ -11,7 +11,7 @@
  * 实现要点:
  *   - 用 hooks/runs.ts 的 useLogStream 提供 onStdout/onStderr 回调,直接写 xterm
  *     避免大缓冲数组在 React state 中反复 setState 拖性能
- *   - autoFollow:用户滚到底部时自动跟随;手动滚上后停止跟随,显示"⬇ 跳回底部"按钮
+ *   - autoFollow:用户滚到底部时自动跟随;手动滚上后停止跟随,显示"跳回底部"按钮
  *   - stderr 行用 ANSI 31m 红色显示
  *   - 主题色取 :root 的 CSS var(运行时算 getComputedStyle,跟随主题切换会脱钩,
  *     如需 hot-switch 需监听 next-themes;v1 取连接时一次)
@@ -19,6 +19,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTheme } from 'next-themes';
 import {
+  ArrowUp,
+  ArrowDown,
+  ArrowDownToLine,
   CircleAlert,
   CircleCheckBig,
   CirclePause,
@@ -38,6 +41,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
 
 import { Button } from '@/components/ui/button';
+import { displayText } from '@/lib/display-text';
 import { Input } from '@/components/ui/input';
 import {
   Popover,
@@ -82,11 +86,12 @@ function readTermTheme(): ITheme {
     return x || fallback;
   };
   return {
-    background: v('--background', '#0d0f14'),
-    foreground: v('--foreground', '#e5e7eb'),
-    cursor: v('--primary', '#7c8cf2'),
-    cursorAccent: v('--background', '#0d0f14'),
-    selectionBackground: 'rgba(120,120,180,0.35)',
+    // 日志控制台在浅色/深色主题下都保持深色,与运行详情里的输出块一致
+    background: '#0d1017',
+    foreground: '#d7dcea',
+    cursor: v('--primary', '#8e8ffa'),
+    cursorAccent: '#0d1017',
+    selectionBackground: 'rgba(142,143,250,0.32)',
     black: '#0b0e14',
     brightBlack: '#5c6370',
     red: '#ef4444',
@@ -179,6 +184,7 @@ export function LogViewer({
   const bundleRef = useRef<XtermBundle | null>(null);
   const initialWrittenRef = useRef<Set<number>>(new Set());
 
+  const [terminalReady, setTerminalReady] = useState(false);
   const [paused, setPaused] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [following, setFollowing] = useState(autoFollow);
@@ -190,39 +196,56 @@ export function LogViewer({
 
   // 初始化 xterm(一次)
   useEffect(() => {
-    if (!containerRef.current) return;
+    const container = containerRef.current;
+    if (!container) return;
     if (bundleRef.current) return;
 
-    const bundle = buildTerminal();
-    bundle.term.open(containerRef.current);
-    bundleRef.current = bundle;
-    try {
-      bundle.fit.fit();
-    } catch {
-      // 初次 layout 0px 时可能抛;下个 frame 再试
-    }
+    let disposed = false;
+    let bundle: XtermBundle | null = null;
+    let observer: ResizeObserver | null = null;
+    let scrollSubscription: { dispose: () => void } | null = null;
 
-    // ResizeObserver:容器尺寸变化时 fit
-    const ro = new ResizeObserver(() => {
+    // xterm 5 的 open 会创建未取消的 Viewport timer。延后一帧再创建，
+    // 让 StrictMode 的首次 setup → cleanup 探测在 open 之前取消。
+    const frame = requestAnimationFrame(() => {
+      if (disposed || !container.isConnected) return;
+      const opened = buildTerminal();
+      bundle = opened;
+      opened.term.open(container);
+      bundleRef.current = opened;
       try {
-        bundle.fit.fit();
+        opened.fit.fit();
       } catch {
-        // ignore
+        // 首次布局可能尚无有效尺寸；ResizeObserver 在尺寸就绪后重试。
       }
-    });
-    ro.observe(containerRef.current);
 
-    // 用户滚动:判断是否仍贴底,贴底则跟随,否则停止
-    bundle.term.onScroll(() => {
-      const view = bundle.term.buffer.active.viewportY;
-      const base = bundle.term.buffer.active.baseY;
-      setFollowing(view >= base - 1);
+      observer = new ResizeObserver(() => {
+        if (disposed) return;
+        try {
+          opened.fit.fit();
+        } catch {
+          // 容器暂时隐藏或尺寸为零时，等待下一次布局通知。
+        }
+      });
+      observer.observe(container);
+
+      // 用户滚动:判断是否仍贴底,贴底则跟随,否则停止。
+      scrollSubscription = opened.term.onScroll(() => {
+        if (disposed) return;
+        const view = opened.term.buffer.active.viewportY;
+        const base = opened.term.buffer.active.baseY;
+        setFollowing(view >= base - 1);
+      });
+      setTerminalReady(true);
     });
 
     return () => {
-      ro.disconnect();
-      bundle.term.dispose();
-      bundleRef.current = null;
+      disposed = true;
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      scrollSubscription?.dispose();
+      bundle?.term.dispose();
+      if (bundleRef.current === bundle) bundleRef.current = null;
     };
   }, []);
 
@@ -240,7 +263,7 @@ export function LogViewer({
       }
     });
     return () => cancelAnimationFrame(id);
-  }, [resolvedTheme]);
+  }, [resolvedTheme, terminalReady]);
 
   // 写入 initialStdout / initialStderr(在 runId 变化时一次性)
   useEffect(() => {
@@ -250,35 +273,39 @@ export function LogViewer({
     initialWrittenRef.current.add(runId);
     bundle.term.clear();
     if (initialStdout) {
-      bundle.term.write(initialStdout.endsWith('\n') ? initialStdout : initialStdout + '\r\n');
+      bundle.term.write(displayText(initialStdout.endsWith('\n') ? initialStdout : initialStdout + '\r\n'));
     }
     if (initialStderr) {
       const lines = initialStderr.split(/\r?\n/);
       for (const line of lines) {
         if (line) {
-          bundle.term.write(`${ANSI_RED}${line}${ANSI_RESET}\r\n`);
+          bundle.term.write(`${ANSI_RED}${displayText(line)}${ANSI_RESET}\r\n`);
         }
       }
     }
-  }, [runId, initialStdout, initialStderr]);
+  }, [runId, initialStdout, initialStderr, terminalReady]);
 
   // SSE
   const stream = useLogStream(runId, {
-    auto: true,
+    auto: terminalReady,
     onStdout: (line) => {
       const bundle = bundleRef.current;
       if (!bundle || paused) return;
-      bundle.term.write(line + '\r\n');
+      bundle.term.write(displayText(line) + '\r\n');
       if (following) bundle.term.scrollToBottom();
     },
     onStderr: (line) => {
       const bundle = bundleRef.current;
       if (!bundle || paused) return;
-      bundle.term.write(`${ANSI_RED}${line}${ANSI_RESET}\r\n`);
+      bundle.term.write(`${ANSI_RED}${displayText(line)}${ANSI_RESET}\r\n`);
       if (following) bundle.term.scrollToBottom();
     },
     onStatus: () => {
       // status 仅展示在 footer,不写终端
+    },
+    onError: (error) => {
+      const message = error instanceof Error ? error.message : '日志连接中断，请重新打开执行详情。';
+      bundleRef.current?.term.write(`\r\n${ANSI_DIM}— ${message} —${ANSI_RESET}\r\n`);
     },
     onEnd: () => {
       const bundle = bundleRef.current;
@@ -311,15 +338,10 @@ export function LogViewer({
   }
 
   function handleExport() {
-    const bundle = bundleRef.current;
-    if (!bundle) return;
-    const lines: string[] = [];
-    const buf = bundle.term.buffer.active;
-    for (let i = 0; i < buf.length; i += 1) {
-      const line = buf.getLine(i);
-      if (line) lines.push(line.translateToString(true));
-    }
-    const text = lines.join('\n');
+    // Export original stream data, not the typography-normalized terminal buffer.
+    const text = stream.lines.length
+      ? stream.lines.map(line=>line.line).join('\n')
+      : [initialStdout,initialStderr].filter(Boolean).join('\n');
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -376,17 +398,17 @@ export function LogViewer({
     <div
       ref={wrapRef}
       className={cn(
-        'flex w-full flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs',
+        'flex w-full flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm',
         fullscreen && 'rounded-none',
         className,
       )}
     >
       {/* 工具栏 */}
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border bg-muted/30 px-3 text-xs">
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface-2/60 px-3 py-2 text-xs">
         <span className="flex items-center gap-1.5 text-muted-foreground">
           {connecting ? (
             <>
-              <Loader2 className="size-3 animate-spin" strokeWidth={1.75} />
+              <Loader2 className="size-3 animate-spin" />
               <span>连接中…</span>
             </>
           ) : statusInfo.status === 'unknown' ? (
@@ -403,7 +425,7 @@ export function LogViewer({
                   (statusInfo.status === 'running' || statusInfo.status === 'pending') &&
                     'dot-pulse',
                 )}
-              />
+ />
               <span className={cn('font-medium', statusToColor(statusInfo.status as RunStatus))}>
                 {statusToLabel(statusInfo.status as RunStatus)}
               </span>
@@ -421,17 +443,17 @@ export function LogViewer({
           ) : null}
         </span>
 
-        <div className="ml-auto flex items-center gap-1">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-1 max-[400px]:[&_button]:px-1">
           <Popover open={searchOpen} onOpenChange={setSearchOpen}>
             <PopoverTrigger asChild>
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-7 gap-1 px-2 text-xs"
+                className="h-8 gap-1 px-2 text-xs"
                 aria-label="搜索"
                 title="搜索 (Ctrl+F)"
               >
-                <Search className="size-3.5" strokeWidth={1.75} />
+                <Search className="size-3.5" />
                 搜索
               </Button>
             </PopoverTrigger>
@@ -449,16 +471,17 @@ export function LogViewer({
                   placeholder="搜索关键字"
                   className="h-8 text-sm"
                   autoFocus
-                />
+ />
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   className="h-8 px-2"
                   onClick={() => handleSearchNext(true)}
+                  aria-label="上一个匹配"
                   disabled={!searchValue}
                 >
-                  ↑
+                  <ArrowUp size={14}/>
                 </Button>
                 <Button
                   type="button"
@@ -466,12 +489,13 @@ export function LogViewer({
                   size="sm"
                   className="h-8 px-2"
                   onClick={() => handleSearchNext(false)}
+                  aria-label="下一个匹配"
                   disabled={!searchValue}
                 >
-                  ↓
+                  <ArrowDown size={14}/>
                 </Button>
               </div>
-              <p className="mt-1.5 text-[10px] text-muted-foreground">
+              <p className="mt-1.5 text-xs text-muted-foreground">
                 回车下一个 · Shift+回车 上一个
               </p>
             </PopoverContent>
@@ -479,91 +503,92 @@ export function LogViewer({
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 gap-1 px-2 text-xs"
+            className="h-8 gap-1 px-2 text-xs"
             onClick={togglePause}
             disabled={closed}
             aria-label={paused ? '恢复' : '暂停'}
             title={paused ? '恢复' : '暂停'}
           >
             {paused ? (
-              <CirclePlay className="size-3.5" strokeWidth={1.75} />
+              <CirclePlay className="size-3.5" />
             ) : (
-              <CirclePause className="size-3.5" strokeWidth={1.75} />
+              <CirclePause className="size-3.5" />
             )}
             {paused ? '恢复' : '暂停'}
           </Button>
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 gap-1 px-2 text-xs"
+            className="h-8 gap-1 px-2 text-xs"
             onClick={handleClear}
             aria-label="清屏"
             title="清屏(不影响后端日志)"
           >
-            <Eraser className="size-3.5" strokeWidth={1.75} />
+            <Eraser className="size-3.5" />
             清屏
           </Button>
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 gap-1 px-2 text-xs"
+            className="h-8 gap-1 px-2 text-xs"
             onClick={handleExport}
             aria-label="导出"
-            title="下载 .log"
+            title="下载当前缓存原文 .log"
           >
-            <Download className="size-3.5" strokeWidth={1.75} />
+            <Download className="size-3.5" />
             导出
           </Button>
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 gap-1 px-2 text-xs"
+            className="h-8 gap-1 px-2 text-xs"
             onClick={toggleFullscreen}
             aria-label={fullscreen ? '退出全屏' : '全屏'}
             title={fullscreen ? '退出全屏' : '全屏'}
           >
             {fullscreen ? (
-              <Minimize2 className="size-3.5" strokeWidth={1.75} />
+              <Minimize2 className="size-3.5" />
             ) : (
-              <Maximize2 className="size-3.5" strokeWidth={1.75} />
+              <Maximize2 className="size-3.5" />
             )}
           </Button>
         </div>
       </div>
 
       {/* xterm 容器 */}
-      <div className={cn('relative w-full', fullscreen ? 'flex-1' : heightClassName)}>
+      <div className={cn('relative w-full bg-[#0d1017]', fullscreen ? 'flex-1' : heightClassName)}>
         <div ref={containerRef} className="absolute inset-0 px-2 pt-2" />
         {!following ? (
           <Button
             type="button"
             size="sm"
             variant="secondary"
-            className="absolute bottom-3 right-3 z-10 h-7 gap-1 text-xs shadow-md"
+            className="absolute bottom-3 right-3 z-10 h-8 gap-1 text-xs shadow-md"
             onClick={scrollBottom}
           >
-            ⬇ 跳回底部
+            <ArrowDownToLine className="size-3.5" strokeWidth={2} aria-hidden />
+            跳回底部
           </Button>
         ) : null}
         {runId === undefined ? (
-          <div className="absolute inset-0 flex items-center justify-center bg-background/80 text-sm text-muted-foreground">
+          <div className="absolute inset-0 flex items-center justify-center bg-[#0d1017]/85 text-sm text-[#9aa3b8]">
             选中一条 run 以加载日志流
           </div>
         ) : null}
       </div>
 
       {/* 底部状态条 */}
-      <div className="flex h-7 shrink-0 items-center justify-between border-t border-border bg-muted/30 px-3 text-[11px] text-muted-foreground">
+      <div className="flex min-h-7 shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-surface-2/60 px-3 py-1 text-xs text-muted-foreground">
         <span className="flex items-center gap-2 tabular-nums">
           {stream.state === 'open' ? (
-            <CircleCheckBig className="size-3 text-success" strokeWidth={1.75} />
+            <CircleCheckBig className="size-3 text-success" />
           ) : stream.state === 'error' ? (
-            <CircleAlert className="size-3 text-danger" strokeWidth={1.75} />
+            <CircleAlert className="size-3 text-danger" />
           ) : null}
           连接状态:{stream.state}
         </span>
         <span className="tabular-nums">
-          缓存 {stream.lines.length} 行 · run #{runId ?? '-'}
+          缓存 {stream.lines.length} 行 · run #{runId ?? '-'} · 显示规范化，导出保留原文
         </span>
       </div>
     </div>

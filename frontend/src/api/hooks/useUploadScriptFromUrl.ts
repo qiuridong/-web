@@ -63,17 +63,12 @@ function extractErrorMessage(payload: unknown, status: number): string {
 }
 
 async function uploadFromUrl(vars: UploadFromUrlVars): Promise<UploadResponse> {
-  const qs = new URLSearchParams();
-  qs.set('zip_url', vars.zip_url);
-  if (vars.force) qs.set('force', 'true');
-  qs.set('dry_run', String(vars.dry_run ?? true));
-  if (vars.sync_to_nodes && vars.sync_to_nodes.length > 0) {
-    qs.set('sync_to_nodes', vars.sync_to_nodes.join(','));
-  }
-
   const { data, error, response } = await apiClient.POST(
-    `/api/v1/scripts/upload-from-url?${qs.toString()}` as never,
-    {} as never,
+    '/api/v1/scripts/upload-from-url',
+    { params: { query: {
+      zip_url: vars.zip_url, force: vars.force, dry_run: vars.dry_run ?? true,
+      sync_to_nodes: vars.sync_to_nodes?.length ? vars.sync_to_nodes.join(',') : undefined,
+    } } },
   );
 
   if (error) {

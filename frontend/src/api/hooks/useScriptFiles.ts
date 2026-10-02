@@ -74,8 +74,8 @@ async function fetchScriptFiles(
   signal?: AbortSignal,
 ): Promise<ScriptFileItem[]> {
   const { data, error, response } = await apiClient.GET(
-    `/api/v1/scripts/${slug}/files` as never,
-    { signal } as never,
+    '/api/v1/scripts/{slug}/files',
+    { params: { path: { slug: slug } }, signal, },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -88,104 +88,47 @@ async function fetchScriptFiles(
 }
 
 /**
- * 读单文件,后端可能返回 text/plain 或 JSON 包装({path,size,mtime,content})。
- * 这里统一只关心**字符串内容**。
+ * 读取真实 FileReadResponse JSON 包装,只将字符串内容交给编辑器。
  */
 async function fetchScriptFile(
   slug: string,
   path: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  // 走原生 fetch 而非 openapi-fetch:openapi-fetch 默认 JSON parse,
-  // 但后端 GET 文件端点更易返 text/plain;原生 fetch 直接拿 text() 最稳。
-  const encPath = path.split('/').map(encodeURIComponent).join('/');
-  const resp = await fetch(`/api/v1/scripts/${slug}/files/${encPath}`, {
-    credentials: 'include',
-    headers: { Accept: 'text/plain, application/json' },
-    signal,
+  const { data, error, response } = await apiClient.GET('/api/v1/scripts/{slug}/files/{path}', {
+    params: { path: { slug, path } }, signal,
   });
-  if (!resp.ok) {
-    let detail: unknown = null;
-    try {
-      detail = await resp.json();
-    } catch {
-      detail = await resp.text();
-    }
-    const err: Error & { status?: number; detail?: unknown } = new Error(
-      typeof detail === 'string'
-        ? detail
-        : (detail && typeof detail === 'object' && 'detail' in detail
-            ? String((detail as { detail: unknown }).detail)
-            : `HTTP ${resp.status}`),
-    );
-    err.status = resp.status;
-    err.detail = detail;
-    throw err;
+  if (error || !data) {
+    throw Object.assign(new Error(formatError(error) || '文件内容响应为空'), {
+      status: response.status, detail: error,
+    });
   }
-  const ct = resp.headers.get('content-type') || '';
-  if (ct.includes('application/json')) {
-    const j = (await resp.json()) as { content?: string };
-    return j.content ?? '';
-  }
-  return resp.text();
+  return data.content;
 }
 
 async function saveScriptFile(payload: SaveFilePayload): Promise<FileWriteResponse> {
-  const encPath = payload.path.split('/').map(encodeURIComponent).join('/');
-  const qs = new URLSearchParams();
-  if (payload.skip_dry_run) qs.set('skip_dry_run', 'true');
-  const url = `/api/v1/scripts/${payload.slug}/files/${encPath}${
-    qs.toString() ? `?${qs.toString()}` : ''
-  }`;
-  const resp = await fetch(url, {
-    method: 'PUT',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'text/plain; charset=utf-8',
-      'X-Requested-With': 'fetch',
-      Accept: 'application/json',
+  const { data, error, response } = await apiClient.PUT('/api/v1/scripts/{slug}/files/{path}', {
+    params: {
+      path: { slug: payload.slug, path: payload.path },
+      query: { skip_dry_run: payload.skip_dry_run },
     },
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
     body: payload.content,
+    bodySerializer: (body) => body,
   });
-  if (!resp.ok) {
-    let detail: unknown = null;
-    try {
-      detail = await resp.json();
-    } catch {
-      detail = await resp.text();
-    }
-    // 解析后端错误：自定义 AppException 格式 {"error":{"code","message","details"}}
-    // details 里含 exit_code/stderr_excerpt 等 dry-run 信息
-    let msg = `HTTP ${resp.status}`;
-    let errorDetail: unknown = null;
-    if (typeof detail === 'string') {
-      msg = detail;
-    } else if (typeof detail === 'object' && detail !== null) {
-      const d = detail as Record<string, unknown>;
-      if (typeof d.error === 'object' && d.error !== null) {
-        const e = d.error as Record<string, unknown>;
-        if (typeof e.message === 'string') msg = e.message;
-        errorDetail = e.details ?? null;
-      } else if (typeof d.detail === 'string') {
-        msg = d.detail;
-        errorDetail = d;
-      } else {
-        errorDetail = d;
-      }
-    }
-    const err: Error & { status?: number; detail?: unknown } = new Error(msg);
-    err.status = resp.status;
-    err.detail = errorDetail;
-    throw err;
+  if (error || !data) {
+    throw Object.assign(new Error(formatError(error) || '文件保存响应为空'), {
+      status: response.status, detail: error?.error.details ?? error,
+    });
   }
-  return (await resp.json()) as FileWriteResponse;
+  return data as FileWriteResponse;
 }
 
 async function deleteScriptFull(slug: string): Promise<void> {
   // 带 delete_files=true,删 DB + 磁盘文件(MVP-5 新增)
   const { error, response } = await apiClient.DELETE(
-    `/api/v1/scripts/${slug}?confirm=true&delete_files=true` as never,
-    {} as never,
+    '/api/v1/scripts/{slug}',
+    { params: { path: { slug }, query: { confirm: true, delete_files: true } } },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {

@@ -18,6 +18,7 @@
  * - background_blur → main backdrop-filter: blur()
  * - background_opacity → main background overlay alpha
  * - background_blend_mode → CSS background-blend-mode
+ * - accent_color → 全站主题色(服务器保存,多设备一致)
  */
 import { useEffect } from 'react';
 import {
@@ -51,6 +52,8 @@ export interface AppearanceData {
   background_opacity: number;
   /** CSS background-blend-mode(normal / multiply / overlay / etc)*/
   background_blend_mode: string;
+  /** 主题色 hex(#rrggbb);空字符串 = 沿用浏览器本地缓存或内置默认 */
+  accent_color: string;
 }
 
 export const DEFAULT_APPEARANCE: AppearanceData = {
@@ -63,6 +66,7 @@ export const DEFAULT_APPEARANCE: AppearanceData = {
   // 默认壁纸(二次元黄昏)较亮,overlay 0.5 既能看清壁纸又保证内容可读
   background_opacity: 0.5,
   background_blend_mode: 'normal',
+  accent_color: '',
 };
 
 // ====================== Fetch helpers ======================
@@ -74,8 +78,8 @@ interface SettingValue {
 
 async function fetchAppearance(signal?: AbortSignal): Promise<AppearanceData> {
   const { data, error, response } = await apiClient.GET(
-    '/api/v1/settings/appearance' as never,
-    { signal } as never,
+    '/api/v1/settings/{key}',
+    { params: { path: { key: 'appearance' } }, signal },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {
@@ -107,8 +111,8 @@ async function fetchAppearance(signal?: AbortSignal): Promise<AppearanceData> {
 
 async function putAppearance(data: AppearanceData): Promise<AppearanceData> {
   const { error, response } = await apiClient.PUT(
-    '/api/v1/settings/appearance' as never,
-    { body: { value: data } } as never,
+    '/api/v1/settings/{key}',
+    { params: { path: { key: 'appearance' } }, body: { value: data } },
   );
   if (error) {
     throw Object.assign(new Error(formatError(error)), {

@@ -26,6 +26,10 @@ import {
   ScrollText,
   Settings,
   Sun,
+  Gauge,
+  Server,
+  Activity,
+  Boxes,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -77,7 +81,7 @@ export function CommandPalette() {
     try {
       await logout.mutateAsync();
     } catch {
-      // ignore
+      return; // Keep the real session state if the server did not log out.
     }
     clearUser();
     toast.success('已退出登录');
@@ -95,6 +99,10 @@ export function CommandPalette() {
       <CommandList>
         <CommandEmpty>无匹配</CommandEmpty>
         <CommandGroup heading="导航">
+          <CommandItem onSelect={() => go('/monitor')}><Gauge /><span>节点监控</span></CommandItem>
+          <CommandItem onSelect={() => go('/nodes')}><Server /><span>节点管理</span></CommandItem>
+          <CommandItem onSelect={() => go('/runs')}><Activity /><span>执行历史</span></CommandItem>
+          <CommandItem onSelect={() => go('/instances')}><Boxes /><span>全部实例</span></CommandItem>
           <CommandItem onSelect={() => go('/dashboard')}>
             <LayoutDashboard />
             <span>仪表盘</span>
@@ -152,7 +160,7 @@ export function CommandPalette() {
                   <ScrollText />
                   <div className="flex flex-col">
                     <span>{s.name}</span>
-                    <span className="font-mono text-[10px] text-muted-foreground">{s.slug}</span>
+                    <span className="font-mono text-xs text-muted-foreground">{s.slug}</span>
                   </div>
                 </CommandItem>
               ))}

@@ -18,13 +18,22 @@ import { zhCN } from 'date-fns/locale';
  * 修法:string 输入若无显式时区(Z / +HH:MM / -HH:MM),自动补 'Z' 假定 UTC,
  * 让 parseISO 正确转成本地时间显示。
  */
-function toDate(input: string | number | Date): Date {
+export function parseApiDate(input: string | number | Date): Date {
   if (typeof input === 'string') {
     const hasTz = /([Zz]|[+-]\d{2}:?\d{2})$/.test(input);
     return parseISO(hasTz ? input : input + 'Z');
   }
   if (typeof input === 'number') return new Date(input);
   return input;
+}
+
+const toDate = parseApiDate;
+
+/** All countdowns use the same UTC parser and the same caller-provided clock. */
+export function minutesUntil(input: string | null | undefined, now = Date.now()): number | null {
+  if (!input) return null;
+  const timestamp = parseApiDate(input).getTime();
+  return Number.isFinite(timestamp) ? Math.max(0, Math.ceil((timestamp - now) / 60_000)) : null;
 }
 
 /**
@@ -91,4 +100,33 @@ export function formatDuration(ms: number | null | undefined): string {
   if (min > 0) parts.push(`${min}m`);
   parts.push(`${sec}s`);
   return parts.join(' ');
+}
+
+/** 按本地小时给出问候语。 */
+export function greetingFor(hour: number): string {
+  if (hour < 5) return '夜深了';
+  if (hour < 11) return '早上好';
+  if (hour < 13) return '中午好';
+  if (hour < 18) return '下午好';
+  return '晚上好';
+}
+
+/** 「37 分钟后」「2 小时 5 分后」「明天 08:15」这类倒计时文案;未知返回 null。 */
+export function countdownText(input: string | null | undefined, now = Date.now()): string | null {
+  const minutes = minutesUntil(input, now);
+  if (minutes === null) return null;
+  if (minutes <= 0) return '即将开始';
+  if (minutes < 60) return `${minutes} 分钟后`;
+  if (minutes < 24 * 60) {
+    const h = Math.floor(minutes / 60);
+    const m = minutes % 60;
+    return m ? `${h} 小时 ${m} 分后` : `${h} 小时后`;
+  }
+  return `${Math.round(minutes / 60 / 24)} 天后`;
+}
+
+/** 后端给的 YYYY-MM-DD 自然日(已按业务时区划分)直接拆字段,不经过浏览器时区换算。 */
+export function dayLabel(date: string): string {
+  const [, month, day] = date.split('-');
+  return month && day ? `${Number(month)}月${Number(day)}日` : date;
 }

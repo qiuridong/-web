@@ -15,14 +15,18 @@ import { toast } from 'sonner';
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowUpCircle,
   CheckCircle2,
   Download,
   ExternalLink,
   FileCode2,
+  HardDrive,
   Loader2,
   PackageOpen,
   RefreshCw,
   Search,
+  Store,
+  UserRound,
 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -30,7 +34,10 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import PageHeader from '@/components/common/PageHeader';
 import EmptyState from '@/components/common/EmptyState';
+import { EntityIcon } from '@/components/common/EntityIcon';
+import { PageShell } from '@/components/layout/PageShell';
 import { useUploadScriptFromUrl } from '@/api/hooks/useUploadScriptFromUrl';
+import { useScripts } from '@/api/hooks/scripts';
 import type { UploadError } from '@/api/hooks/useScriptUpload';
 import { useDebounce } from '@/hooks/useDebounce';
 import { formatBytes } from '@/lib/format';
@@ -89,6 +96,9 @@ interface InstallState {
 export function ScriptMarketplace() {
   const navigate = useNavigate();
   const install = useUploadScriptFromUrl();
+  // 本地已装脚本:标出「已安装 / 可更新」;读取失败时只是不标注,不影响浏览货架
+  const local = useScripts();
+  const installed = useMemo(() => new Map((local.data ?? []).map((script) => [script.slug, script.version])), [local.data]);
 
   const [searchRaw, setSearchRaw] = useState('');
   const search = useDebounce(searchRaw, 200);
@@ -165,100 +175,85 @@ export function ScriptMarketplace() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1440px] px-6 py-8">
+    <PageShell>
       <PageHeader
         title="脚本市场"
-        description={`从脚本货架一键安装到管家 · ${HUB_URL}`}
+        icon={Store}
+        description={
+          <>
+            从脚本货架一键安装到管家，安装后在「脚本」页创建实例即可签到。
+            <span className="ml-1 font-mono text-xs">{HUB_URL}</span>
+          </>
+        }
         actions={
           <>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => navigate('/scripts')}
-            >
-              <ArrowLeft className="size-4" strokeWidth={1.75} />
-              <span className="ml-1.5 hidden sm:inline">返回脚本</span>
+            <Button variant="outline" onClick={() => navigate('/scripts')}>
+              <ArrowLeft />
+              返回脚本
             </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => refetch()}
-              disabled={isFetching}
-            >
-              <RefreshCw
-                className={cn('size-4', isFetching && 'animate-spin')}
-                strokeWidth={1.75}
-              />
-              <span className="ml-1.5">刷新</span>
+            <Button variant="outline" onClick={() => refetch()} disabled={isFetching}>
+              <RefreshCw className={cn(isFetching && 'animate-spin')} />
+              刷新
             </Button>
           </>
         }
       />
 
-      {/* 搜索 */}
-      <div className="mb-5 flex flex-wrap items-center gap-2">
-        <div className="relative min-w-0 flex-1 sm:max-w-sm">
-          <Search
-            className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
-            strokeWidth={1.75}
-          />
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div className="relative w-full sm:max-w-sm">
+          <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
           <Input
             value={searchRaw}
             onChange={(e) => setSearchRaw(e.target.value)}
-            placeholder="搜索货架脚本名 / slug / 标签..."
-            className="h-9 pl-8 text-sm"
+            placeholder="搜索脚本名、标识或标签"
+            aria-label="搜索货架脚本"
+            className="pl-9"
           />
         </div>
         {scripts && scripts.length > 0 ? (
-          <span className="text-xs text-muted-foreground">
-            货架共 {scripts.length} 个脚本
+          <span className="shrink-0 text-[13px] text-muted-foreground">
+            货架共 <strong className="font-semibold text-foreground num">{scripts.length}</strong> 个脚本
           </span>
         ) : null}
       </div>
 
-      {/* 加载 / 错误 / 空 / 网格 */}
       {isLoading ? (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {Array.from({ length: 6 }).map((_, i) => (
-            <div
-              key={`sk-${i}`}
-              className="h-[240px] animate-pulse rounded-xl border border-border bg-muted/30"
-            />
+            <div key={`sk-${i}`} className="panel skeleton-shimmer h-[248px]" />
           ))}
         </div>
       ) : isError ? (
-        <div className="rounded-xl border-2 border-dashed border-danger/30 bg-danger/5">
+        <div className="panel border-danger/25">
           <EmptyState
             icon={AlertCircle}
             title="无法连接脚本货架"
             description={
-              `${(error as Error)?.message ?? '请求失败'} · 货架地址 ${HUB_URL}` +
-              '。请确认货架在线,且已对本站点放行 CORS。'
+              `${(error as Error)?.message ?? '请求失败'} · 货架地址 ${HUB_URL}` + '。请确认货架在线，且已对本站点放行 CORS。'
             }
             action={
               <Button variant="outline" onClick={() => refetch()}>
-                <RefreshCw className="size-4" strokeWidth={1.75} />
-                <span className="ml-1.5">重试</span>
+                <RefreshCw />
+                重试
               </Button>
             }
           />
         </div>
       ) : filtered.length === 0 ? (
-        <div className="rounded-xl border-2 border-dashed border-border bg-card/30">
+        <div className="panel">
           <EmptyState
             icon={search ? Search : PackageOpen}
             title={search ? '没有匹配的脚本' : '货架暂无脚本'}
-            description={
-              search ? '试试清空搜索词' : '货架还没有发布任何脚本'
-            }
+            description={search ? '试试清空搜索词。' : '货架还没有发布任何脚本。'}
           />
         </div>
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {filtered.map((item) => (
             <MarketplaceCard
               key={item.slug}
               item={item}
+              localVersion={installed.get(item.slug)}
               state={installState[item.slug] ?? { status: 'idle' }}
               busy={busySlug === item.slug}
               anyBusy={busySlug !== null}
@@ -268,7 +263,7 @@ export function ScriptMarketplace() {
           ))}
         </div>
       )}
-    </div>
+    </PageShell>
   );
 }
 
@@ -276,6 +271,8 @@ export function ScriptMarketplace() {
 
 interface MarketplaceCardProps {
   item: HubScriptItem;
+  /** 管家里已安装的版本;undefined = 未安装 */
+  localVersion?: string;
   state: InstallState;
   busy: boolean;
   anyBusy: boolean;
@@ -283,95 +280,95 @@ interface MarketplaceCardProps {
   onView: () => void;
 }
 
-function MarketplaceCard({
-  item,
-  state,
-  busy,
-  anyBusy,
-  onInstall,
-  onView,
-}: MarketplaceCardProps) {
+function MarketplaceCard({ item, localVersion, state, busy, anyBusy, onInstall, onView }: MarketplaceCardProps) {
+  const hasUpdate = !!localVersion && localVersion !== item.version;
   return (
-    <div className="flex flex-col rounded-xl border border-border bg-card/60 p-4 transition-colors hover:border-border/80 hover:bg-card">
-      {/* 头部:图标 + 名称 + 版本 */}
-      <div className="mb-2 flex items-start gap-3">
-        <HubIcon item={item} />
+    <article className="panel card-hover flex min-w-0 flex-col gap-3 p-4 sm:p-5">
+      <div className="flex items-start gap-3">
+        <EntityIcon seed={item.slug} name={item.name} size="lg" />
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-medium text-foreground">{item.name}</div>
-          <div className="truncate font-mono text-[11px] text-muted-foreground/80">
-            {item.slug}
-          </div>
+          <h3 className="truncate text-[15px] font-semibold text-foreground">{item.name}</h3>
+          <p className="truncate text-xs text-muted-foreground">
+            <span className="font-mono">{item.slug}</span>
+            <span className="ml-1.5">v{item.version}</span>
+          </p>
         </div>
-        <Badge
-          variant="outline"
-          className="shrink-0 font-mono text-[10px] font-normal text-muted-foreground"
-        >
-          v{item.version}
-        </Badge>
+        {localVersion ? (
+          hasUpdate ? (
+            <Badge variant="warning" title={`已安装 v${localVersion}`}>
+              <ArrowUpCircle />
+              可更新
+            </Badge>
+          ) : (
+            <Badge variant="success">
+              <CheckCircle2 />
+              已安装
+            </Badge>
+          )
+        ) : null}
       </div>
 
-      {/* 描述 */}
-      <p className="mb-3 line-clamp-2 min-h-[2.5em] text-xs text-muted-foreground">
+      <p className="line-clamp-2 min-h-[2.75rem] text-[13px] leading-[1.375rem] text-muted-foreground">
         {item.description || '暂无描述'}
       </p>
 
-      {/* 标签 */}
       {item.tags.length > 0 ? (
-        <div className="mb-3 flex flex-wrap gap-1">
+        <div className="flex flex-wrap gap-1">
           {item.tags.slice(0, 4).map((t) => (
-            <span
-              key={t}
-              className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
-            >
+            <span key={t} className="rounded-full bg-primary/[0.08] px-2 py-0.5 text-xs text-primary">
               {t}
             </span>
           ))}
         </div>
       ) : null}
 
-      {/* 元信息 */}
-      <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-muted-foreground/80">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <span className="flex items-center gap-1">
-          <FileCode2 className="size-3" strokeWidth={1.75} />
-          {item.file_count} 文件
+          <FileCode2 className="size-3.5" aria-hidden />
+          {item.file_count} 个文件
         </span>
-        <span>{formatBytes(item.size_bytes)}</span>
         <span className="flex items-center gap-1">
-          <Download className="size-3" strokeWidth={1.75} />
-          {item.download_count}
+          <HardDrive className="size-3.5" aria-hidden />
+          {formatBytes(item.size_bytes)}
         </span>
-        {item.author ? <span>· {item.author}</span> : null}
+        <span className="flex items-center gap-1">
+          <Download className="size-3.5" aria-hidden />
+          {item.download_count} 次
+        </span>
+        {item.author ? (
+          <span className="flex items-center gap-1">
+            <UserRound className="size-3.5" aria-hidden />
+            {item.author}
+          </span>
+        ) : null}
       </div>
 
-      {/* 操作 */}
-      <div className="mt-auto flex items-center gap-2 pt-1">
-        <InstallButton state={state} busy={busy} disabled={anyBusy} onInstall={onInstall} />
-        {state.status === 'done' ? (
-          <Button variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={onView}>
+      <div className="mt-auto flex items-center gap-2 border-t border-border pt-3">
+        <InstallButton state={state} busy={busy} disabled={anyBusy} installed={!!localVersion} onInstall={onInstall} />
+        {state.status === 'done' || localVersion ? (
+          <Button variant="ghost" size="sm" onClick={onView}>
             查看
           </Button>
-        ) : item.homepage ? (
+        ) : null}
+        {item.homepage ? (
           <Button
             variant="ghost"
-            size="icon"
-            className="size-8 shrink-0"
+            size="icon-sm"
+            className="shrink-0"
             aria-label="主页"
             onClick={() => window.open(item.homepage!, '_blank', 'noopener,noreferrer')}
           >
-            <ExternalLink className="size-3.5" strokeWidth={1.75} />
+            <ExternalLink />
           </Button>
         ) : null}
       </div>
 
-      {/* 冲突 / 错误提示 */}
       {state.status === 'conflict' ? (
-        <p className="mt-2 text-[10.5px] text-warning">
-          {state.message}，可点「覆盖安装」替换。
-        </p>
+        <p className="text-xs text-warning">{state.message}，可点「覆盖安装」替换。</p>
       ) : state.status === 'error' ? (
-        <p className="mt-2 line-clamp-2 text-[10.5px] text-danger">{state.message}</p>
+        <p className="line-clamp-2 text-xs text-danger">{state.message}</p>
       ) : null}
-    </div>
+    </article>
   );
 }
 
@@ -379,90 +376,50 @@ function InstallButton({
   state,
   busy,
   disabled,
+  installed,
   onInstall,
 }: {
   state: InstallState;
   busy: boolean;
   disabled: boolean;
+  installed: boolean;
   onInstall: (force: boolean) => void;
 }) {
   if (busy) {
     return (
-      <Button size="sm" className="h-8 flex-1 text-xs" disabled>
-        <Loader2 className="mr-1.5 size-3.5 animate-spin" strokeWidth={1.75} />
+      <Button size="sm" className="flex-1" disabled>
+        <Loader2 className="animate-spin" />
         安装中
       </Button>
     );
   }
   if (state.status === 'done') {
     return (
-      <Button
-        size="sm"
-        variant="outline"
-        className="h-8 flex-1 border-success/30 text-xs text-success"
-        disabled
-      >
-        <CheckCircle2 className="mr-1.5 size-3.5" strokeWidth={1.75} />
+      <Button size="sm" variant="outline" className="flex-1 border-success/30 text-success" disabled>
+        <CheckCircle2 />
         已安装
       </Button>
     );
   }
-  if (state.status === 'conflict') {
+  if (state.status === 'conflict' || installed) {
     return (
       <Button
         size="sm"
         variant="outline"
-        className="h-8 flex-1 border-warning/40 text-xs text-warning hover:text-warning"
+        className="flex-1 border-warning/40 text-warning hover:text-warning"
         disabled={disabled}
         onClick={() => onInstall(true)}
       >
-        <Download className="mr-1.5 size-3.5" strokeWidth={1.75} />
+        <Download />
         覆盖安装
       </Button>
     );
   }
   return (
-    <Button
-      size="sm"
-      className="h-8 flex-1 text-xs"
-      disabled={disabled}
-      onClick={() => onInstall(false)}
-    >
-      <Download className="mr-1.5 size-3.5" strokeWidth={1.75} />
+    <Button size="sm" className="flex-1" disabled={disabled} onClick={() => onInstall(false)}>
+      <Download />
       {state.status === 'error' ? '重试安装' : '安装'}
     </Button>
-  );
-}
-
-function HubIcon({ item }: { item: HubScriptItem }) {
-  const [broken, setBroken] = useState(false);
-  if (item.has_icon && !broken) {
-    return (
-      <img
-        src={`${HUB_URL}/api/scripts/${item.slug}/icon`}
-        alt={item.name}
-        className="size-9 shrink-0 rounded-md border border-border bg-background object-contain p-0.5"
-        onError={() => setBroken(true)}
-        draggable={false}
-      />
-    );
-  }
-  // 回落:slug 派生色 + 首字母
-  let h = 0;
-  for (let i = 0; i < item.slug.length; i += 1) h = (h * 31 + item.slug.charCodeAt(i)) | 0;
-  const variant = (Math.abs(h) % 5) + 1;
-  const first = item.name.trim()[0] ?? item.slug[0] ?? '·';
-  return (
-    <div
-      className="flex size-9 shrink-0 items-center justify-center rounded-md text-sm font-medium"
-      style={{
-        background: `color-mix(in oklch, var(--chart-${variant}) 14%, transparent)`,
-        color: `var(--chart-${variant})`,
-      }}
-      aria-hidden
-    >
-      {/[A-Za-z]/.test(first) ? first.toUpperCase() : first}
-    </div>
   );
 }
 

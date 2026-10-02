@@ -7,9 +7,7 @@
  * 取消语义(后端 `POST /runs/{id}/cancel` + `run_service.cancel_run` 已有):
  *   - pending            → 任务还没派给节点,取消后永不执行(干净取消)
  *   - running · 本地节点  → executor 直接 SIGTERM → SIGKILL 子进程(真终止)
- *   - running · 远程节点  → 仅翻 DB 状态为 cancelled;agent 单线程串行,当前 run
- *     的子进程会跑完(结果上报时被识别为 already_cancelled 而丢弃)。所以远程
- *     "运行中"是软取消 —— 弹窗里向用户说清楚,避免误以为脚本立刻停了。
+ *   - running → 持久化取消请求，执行端确认终止后才显示 cancelled。
  */
 import { useState } from 'react';
 import { Ban, Loader2 } from 'lucide-react';
@@ -31,6 +29,7 @@ import { cn } from '@/lib/utils';
 interface CancelRunButtonProps {
   runId: number;
   status: RunStatus | undefined;
+  cancelRequested?: boolean;
   /** 按钮尺寸(默认 sm) */
   size?: 'sm' | 'default' | 'icon';
   /** 额外 class */
@@ -46,6 +45,7 @@ const CANCELLABLE: RunStatus[] = ['pending', 'running'];
 export function CancelRunButton({
   runId,
   status,
+  cancelRequested = false,
   size = 'sm',
   className,
   iconOnly = false,
@@ -71,9 +71,10 @@ export function CancelRunButton({
           setOpen(true);
         }}
         aria-label={`取消运行 #${runId}`}
+        disabled={cancelRequested || cancel.isPending}
       >
         <Ban className="size-4" strokeWidth={1.75} />
-        {!iconOnly && <span className="ml-1.5">取消运行</span>}
+        {!iconOnly && <span className="ml-1.5">{cancelRequested ? '等待终止确认' : '取消运行'}</span>}
       </Button>
 
       <AlertDialog open={open} onOpenChange={setOpen}>
@@ -86,14 +87,14 @@ export function CancelRunButton({
             <AlertDialogDescription>
               {status === 'pending'
                 ? '该任务还在排队、尚未派发到节点,取消后将不会执行。'
-                : '将向执行该任务的节点发送取消信号,并把这次运行标记为「已取消」。'}
+                : '将保存取消请求；执行端确认进程已终止后，才会显示「已取消」。'}
             </AlertDialogDescription>
           </AlertDialogHeader>
 
           {status === 'running' ? (
             <div className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-relaxed text-foreground">
-              注:远程节点为单线程串行执行 —— 若脚本已在运行(如随机延迟中),
-              当前这一次会跑完后才停,运行结果会被丢弃。本地节点则会立即终止子进程。
+              远程节点需运行 Agent 1.4.0 或更新版本。节点离线或版本过旧时，
+              请求会保持待确认；已经发生的签到等操作无法撤销。
             </div>
           ) : null}
 
