@@ -1,2 +1,6 @@
 seleniumbase>=4.20
 xvfbwrapper>=0.2
+# uc_gui_click_captcha() 真实点击 Turnstile 的底层依赖。SeleniumBase 会按需自装,
+# 但那条 pip 不带 --break-system-packages,PEP 668 节点(Debian 12+/Ubuntu 24.04)会失败,
+# 表现为「Turnstile 点击调用异常 → 一次都点不动」。脚本 _ensure_dependencies 已提前预装。
+pyautogui>=0.9.54

@@ -1,4 +1,4 @@
-r"""JMComic(18comic.vip)每日签到 — v1.6.6 全程真浏览器(账密登录 + 真实点击签到)。
+r"""JMComic(18comic.vip)每日签到 — v1.7.4 全程真浏览器(账密登录 + 真实点击签到,CF 点击时序修复)。
 
 ================================================================
 为什么是 v1.6.x(2026-06-17/18 多轮真机验证后的最终方向)
@@ -41,6 +41,42 @@ v1.6.5:真机发现点击 captcha 后页面持续卡 "Just a moment" 不跳转(C
        借鉴 6-16 的 v1.1.0(拿到 cf_clearance 就够):拿到 clearance 后主动带 cookie 重新导航首页(uc_open_with_reconnect)最多 3 次,让 CF 放行真首页;封锁页(终态)不 reload 直接回退。
 v1.6.6:真机 run 121 本机已跑通过 CF→546KB 真首页→找到登录框→填表 OK,只差点击登录按钮失败(.login_submit 在 modal 里不可见,uc_click/普通 click 都要求可见)。
        _genuine_click 加第三层 JS click 兜底(execute_script arguments[0].click()):绕过可见性直接触发 click handler → 页面原生 $.post(登录/签到非过 CF,请求仍由真浏览器发出,无需真人鼠标)。
+v1.7.0:真机确诊「登录成功但 /user/ 页面 JM 服务端 500」——2026-07-06 起 /user/ 持续 5xx(空响应),旧逻辑把它误判为账密错、无重试(run 178/179/180)。
+       (HAR 证实:首页 / 的 DOM 同样含 data-dailyid + #bouns-popup + .login-bouns;且 /user/ 5xx 早在 2026-05-23 HAR 即间歇出现,是本站老毛病。)
+       新增「/user/ 5xx 首页保底」:_looks_like_error_page 识别 5xx 错误页 → 抛 JmUserPageUnavailable(不判账密错) →
+       _attempt_via_outlet 保底改用首页(_get_daily_id_from_home + _genuine_sign(recheck_url=HOME_URL))完成签到。/user/ 恢复即自动走回正常路径。
+v1.7.1:依赖自举跨 VPS 根治——装到全新节点报 `E: Unable to locate package xvfb`(apt exit 100)。真因:全新机软件源索引为空,
+       旧逻辑不先 `apt-get update` 就 `apt-get install`,apt 定位不到包。改造 _ensure_dependencies:
+       ① 装任何系统包前先刷新软件源索引(带重试);② 非 root 自动加 sudo;③ 多发行版适配(apt/dnf/yum/zypper/pacman/apk)
+       + 各自包名映射 + 按发行版装 Chrome(.deb/.rpm);④ 非致命步骤 best-effort,Xvfb/Chrome 失败给可操作报错。
+v1.7.2:修 CF 通过状态误判——浏览器 cookie 存储中出现 cf_clearance 不等于当前挑战已被接受;截图仍显示
+       "Verify you are human" 时旧逻辑却记录“已拿 clearance”并连续重导航。改为页面状态是唯一通过判据:
+       只要仍是挑战页就继续点击 Turnstile;cookie 仅作诊断。每次点击后最多主动重导航一次,若仍是挑战页则回到点击流程,
+       不再把 cookie 存在误报为通过。
+v1.7.3:修 v1.7.2 引入的时序回归——真机 run #10 连续 5 次点击 Turnstile 无一被接受(v1.6.6/run 122 能过)。
+       比对发现业务侧(登录/填表/签到/复检)的等待一字未改,**唯一**被改动的时序就在点击 CF 之后那一段:
+       ① v1.6.6 是 `uc_gui_click_captcha()` → `time.sleep(9)` 全程静默、窗口内仅 1 次 get_cookies;
+          v1.7.2 换成 t=0 立刻读 + 每 1 秒读 html+title+cookies(同一窗口约 36 次 CDP 往返、静默 0 秒)。
+          UC 模式每次读属性都重新附着 CDP(Runtime.enable),正是 CF challenge-platform 的识别特征 ——
+          v1.6.5 早已记录「CDP 重连打断 CF 自动跳转」,v1.7.2 等于把这条教训反着做。
+          → 恢复"先完全静默(默认 9s,期间绝不碰 driver),再低频轮询(3s 一次)"。
+       ② v1.7.2 把重新导航塞进点击循环(每次点击后 reload 一次)。uc_open_with_reconnect 是全新导航 →
+          服务端发全新挑战,当次点击的进度全部作废,5 次点击互相清零(reloads=5),且触发条件只看 cookie
+          存在、不看是否新发,第 1 次的旧值会连累后面 4 次。
+          → 改成外层换挑战 / 内层在**同一个**挑战上连续点击;reload 只在轮次之间做,预算 2 次。
+       ③ `passed` 只判 `not challenge`,导航途中的空壳页(无 CF marker、title 空)会被当场判"CF 通过"、
+          一秒都不等,后续必然找不到 .login_submit。→ 新增 transitional(<5KB 且非封锁页)不算通过。
+       ④ 依赖:`page_source` 加异常保护(UC 断连瞬间读它旧版会把整轮判成"浏览器过 CF 异常");
+          tkinter 探测由 PATH 的 python3 改为 sys.executable(venv 节点会探错解释器,导致真正跑脚本的
+          解释器缺 tkinter → pyautogui import 失败 → 一次都点不动);提前用 --break-system-packages
+          预装 pyautogui(SeleniumBase 按需装的那条 pip 不带该参数,PEP 668 节点上会失败)。
+v1.7.4:修 v1.7.3 的过度纠正——真机 run 12 日志显示 9 次点击里 7 次都拿到**新发**的
+       cf_clearance,却因 v1.7.3「点击之间一律不导航」而一张都没用,全部白点。
+       clearance 是 CF 挑战通过后才下发的凭证:到手即说明服务端已认,页面还卡
+       "Just a moment" 只是最后一跳的 JS 被 UC 的 CDP 重连打断(v1.6.5 已记录)。
+       改为按**凭证是否新发**分流:新发 → 立刻带它导航首页补这一跳(v1.1.0/v1.6.5/
+       v1.6.6 制胜动作,run 122 靠它成功);陈旧/无 → 再点一次。每个 clearance 值只
+       敲门一次(用过即记入 used),既恢复制胜路径,又不会重演 v1.7.2 的 reloads=5 空转。
 """
 from __future__ import annotations
 
@@ -48,6 +84,7 @@ import importlib.util
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -81,6 +118,10 @@ SEL_LOGIN_SUBMIT = ".login_submit"
 SEL_SIGN_POPUP = "#bouns-popup"
 SEL_SIGN_BTN = ".login-bouns"
 
+# 真业务页(首页 / /user/)实测 >100KB;CF 挑战/拦截页 <30KB;导航途中的空壳只有几百字节。
+# 这个下限只用来把"正在跳转的空壳"挡在"CF 已通过"之外,故取得比挑战页阈值更低,不会误伤。
+_CF_MIN_REAL_PAGE_LEN = 5000
+
 
 # ============================================================
 # 业务异常
@@ -106,6 +147,12 @@ class JmLoginFailed(JmError):
     """账号/密码错误(登录后仍非登录态且判定为凭证问题)。无重试价值。"""
 
 
+class JmUserPageUnavailable(JmError):
+    """/user/ 页面 JM 服务端 5xx 不可用(空/错误页,与登录态/账密无关)。
+    触发保底:改用首页(/)完成签到(首页 DOM 同样含 data-dailyid + #bouns-popup + .login-bouns)。
+    /user/ 间歇 5xx 是本站老毛病(2026-05-23 HAR 即见 503),不可判为账密错、不该放弃。"""
+
+
 class JmLoginEndpointError(JmError):
     """登录流程异常(模态框未出现 / 点击失败 / 登录后仍未登录态)。可重试。"""
 
@@ -120,8 +167,249 @@ class JmNetworkError(JmError):
 
 # ============================================================
 # 依赖自动安装(seleniumbase + xvfbwrapper + 系统库 + Chrome)
+#
+# 设计目标(2026-07-12 v1.7.1):让本脚本能在**任意全新 Linux VPS**上自举依赖。
+# 全新机 / 精简镜像的软件源索引(/var/lib/apt/lists)常为空,若不先刷新就 install,
+# 会报 `E: Unable to locate package`(apt exit 100)—— 这正是"装到新节点就失败"的头号坑。
+# 因此本模块:① 装任何系统包前先刷新软件源索引(带重试);② 非 root 自动加 sudo;
+# ③ 多发行版包管理器适配(apt/dnf/yum/zypper/pacman/apk)+ 各自包名映射;
+# ④ 非致命步骤 best-effort,致命步骤(Xvfb/Chrome)失败时给出可操作的明确报错。
 # ============================================================
+
+# 受支持的系统包管理器,按此顺序探测(先命中先用)
+_PKG_MANAGERS = ("apt-get", "dnf", "yum", "zypper", "pacman", "apk")
+
+# 逻辑依赖 → 各包管理器下的具体包名。缺某管理器的键 = 该系统无需/靠依赖解析自动带。
+_SYS_PKG_MAP: dict[str, dict[str, list[str]]] = {
+    "xvfb": {
+        "apt-get": ["xvfb"],
+        "dnf": ["xorg-x11-server-Xvfb"],
+        "yum": ["xorg-x11-server-Xvfb"],
+        "zypper": ["xorg-x11-server-Xvfb"],
+        "pacman": ["xorg-server-xvfb"],
+        "apk": ["xvfb"],
+    },
+    "tk": {
+        "apt-get": ["python3-tk", "python3-dev"],
+        "dnf": ["python3-tkinter"],
+        "yum": ["python3-tkinter"],
+        "zypper": ["python3-tk"],
+        "pacman": ["tk"],
+        "apk": ["python3-tkinter"],
+    },
+    # Chrome 运行库:仅 Debian/Ubuntu 显式列(其余发行版靠 Chrome 包自身依赖解析)
+    "chrome_libs": {
+        "apt-get": [
+            "libnspr4", "libnss3", "libgbm1", "libasound2",
+            "libx11-xcb1", "libxcb-dri3-0", "libdrm2",
+            "libxcomposite1", "libxdamage1", "libxrandr2",
+            "libpango-1.0-0", "libcairo2", "libatspi2.0-0",
+            "fonts-liberation", "libvulkan1",
+        ],
+    },
+}
+
+
+def _which(name: str) -> bool:
+    """命令是否在 PATH 中可用。"""
+    return shutil.which(name) is not None
+
+
+def _detect_pkg_mgr() -> str | None:
+    """探测本机可用的系统包管理器(apt/dnf/yum/zypper/pacman/apk)。"""
+    for mgr in _PKG_MANAGERS:
+        if _which(mgr):
+            return mgr
+    return None
+
+
+def _priv_prefix() -> list[str] | None:
+    """系统包命令的提权前缀:
+    - root(euid==0)→ [](直接执行)
+    - 非 root 但有 sudo → ['sudo', '-n'](非交互免密;要密码会立即失败而非挂起)
+    - 非 root 且无 sudo → None(无法安装系统包,上层据此明确报错)
+    """
+    if getattr(os, "geteuid", lambda: 1)() == 0:
+        return []
+    if _which("sudo"):
+        return ["sudo", "-n"]
+    return None
+
+
+def _apt_env_prefix() -> list[str]:
+    """apt 非交互前缀:用 `env VAR=..` 形式,确保经 sudo 也不丢环境变量。"""
+    return ["env", "DEBIAN_FRONTEND=noninteractive"]
+
+
+def _pkg_update_cmd(mgr: str, priv: list[str]) -> list[str]:
+    """刷新软件源索引的命令(全新机首装必需,规避 'Unable to locate package')。"""
+    return {
+        "apt-get": priv + _apt_env_prefix() + ["apt-get", "update", "-y"],
+        "dnf": priv + ["dnf", "-y", "makecache"],
+        "yum": priv + ["yum", "-y", "makecache"],
+        "zypper": priv + ["zypper", "--non-interactive", "refresh"],
+        "pacman": priv + ["pacman", "-Sy", "--noconfirm"],
+        "apk": priv + ["apk", "update"],
+    }[mgr]
+
+
+def _pkg_install_cmd(mgr: str, priv: list[str], pkgs: list[str]) -> list[str]:
+    """安装若干系统包的命令(各发行版语法)。"""
+    return {
+        "apt-get": priv + _apt_env_prefix() + ["apt-get", "install", "-y", *pkgs],
+        "dnf": priv + ["dnf", "install", "-y", *pkgs],
+        "yum": priv + ["yum", "install", "-y", *pkgs],
+        "zypper": priv + ["zypper", "--non-interactive", "install", *pkgs],
+        "pacman": priv + ["pacman", "-S", "--noconfirm", "--needed", *pkgs],
+        "apk": priv + ["apk", "add", *pkgs],
+    }[mgr]
+
+
+def _dep_run(cmd: list[str], logger, *, check: bool = False, timeout: int = 900):
+    """跑一条系统命令:统一超时 + 失败时打印尾部日志。check=True 时失败 raise。"""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        logger.warning(f"命令超时({timeout}s): {' '.join(cmd[:6])}…")
+        if check:
+            raise
+        return None
+    if proc.returncode != 0:
+        tail = " | ".join((proc.stderr or proc.stdout or "").strip().splitlines()[-4:])
+        logger.warning(f"命令退出码 {proc.returncode}: {' '.join(cmd[:6])}… — {tail}")
+        if check:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout, proc.stderr)
+    return proc
+
+
+def _refresh_pkg_index(mgr: str, priv: list[str], logger) -> bool:
+    """刷新软件源索引(带 3 次重试,应对全新机网络抖动)。返回是否成功。"""
+    for attempt in range(3):
+        proc = _dep_run(_pkg_update_cmd(mgr, priv), logger, timeout=300)
+        if proc is not None and proc.returncode == 0:
+            return True
+        logger.warning(f"软件源刷新第 {attempt + 1}/3 次未成功,3 秒后重试...")
+        time.sleep(3)
+    return False
+
+
+def _apt_enable_universe(priv: list[str], logger) -> bool:
+    """Ubuntu 上 xvfb 属 universe 组件;精简镜像可能未启用 → 尝试启用(best-effort)。"""
+    tool = "add-apt-repository" if _which("add-apt-repository") else (
+        "apt-add-repository" if _which("apt-add-repository") else None)
+    if tool is None:
+        return False
+    logger.info("尝试启用 Ubuntu universe 组件后重装...")
+    _dep_run(priv + [tool, "-y", "universe"], logger, timeout=120)
+    return True
+
+
+def _install_chrome(mgr: str, priv: list[str], logger) -> None:
+    """按发行版安装 Google Chrome Stable。装不上给可操作报错。"""
+    logger.info("未检测到 Google Chrome,正在安装 Chrome Stable...")
+    if mgr == "apt-get":
+        url = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+        dl = _dep_run(["bash", "-c",
+                       f"wget -q -O /tmp/chrome.deb {url} || curl -fsSL -o /tmp/chrome.deb {url}"],
+                      logger, timeout=300)
+        if dl is None or dl.returncode != 0:
+            raise RuntimeError("下载 Chrome .deb 失败(节点网络不可达 dl.google.com?)")
+        proc = _dep_run(_pkg_install_cmd("apt-get", priv, ["/tmp/chrome.deb"]), logger, timeout=600)
+        if proc is None or proc.returncode != 0:
+            # 老 apt 不支持直接装本地 deb → dpkg + apt-get -f install 补依赖兜底
+            logger.info("apt 直装本地 deb 失败,改用 dpkg + apt-get -f install 兜底...")
+            _dep_run(priv + ["dpkg", "-i", "/tmp/chrome.deb"], logger, timeout=300)
+            _dep_run(priv + _apt_env_prefix() + ["apt-get", "install", "-y", "-f"], logger, timeout=600)
+    elif mgr in ("dnf", "yum", "zypper"):
+        url = "https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm"
+        dl = _dep_run(["bash", "-c",
+                       f"wget -q -O /tmp/chrome.rpm {url} || curl -fsSL -o /tmp/chrome.rpm {url}"],
+                      logger, timeout=300)
+        if dl is None or dl.returncode != 0:
+            raise RuntimeError("下载 Chrome .rpm 失败(节点网络不可达 dl.google.com?)")
+        _dep_run(_pkg_install_cmd(mgr, priv, ["/tmp/chrome.rpm"]), logger, timeout=600)
+    else:
+        raise RuntimeError(
+            f"该发行版(包管理器={mgr})暂不支持自动安装 Google Chrome。"
+            "请手动安装 google-chrome-stable(或 chromium)后重试。"
+        )
+    if not (_which("google-chrome") or _which("google-chrome-stable")):
+        raise RuntimeError("Chrome 安装命令已跑但仍找不到可执行文件,请检查上面的安装日志。")
+    logger.info("Google Chrome 安装完成")
+
+
+def _ensure_linux_system_deps(logger) -> None:
+    """在 Linux 无头节点上装齐 Xvfb + tkinter + Chrome 运行库 + Google Chrome。
+
+    关键:装任何系统包前先刷新软件源索引,规避全新 VPS 的
+    `E: Unable to locate package`(本脚本 2026-07-12 装到新节点失败的真因)。
+    """
+    need_xvfb = not _which("Xvfb")
+    # ⚠️ 必须用 sys.executable 探测,不能用 PATH 上的 python3(v1.7.3 修):
+    # pip 装包装进的是 sys.executable 的环境,pyautogui 也是在这个解释器里 import tkinter。
+    # 节点用 venv 跑 agent 时两者可能不是同一个解释器 —— 探到系统 python3 有 tkinter 就跳过安装,
+    # 而真正跑脚本的解释器仍缺 tkinter,结果 pyautogui import 失败 → Turnstile 一次都点不动。
+    need_tk = subprocess.run(
+        [sys.executable, "-c", "import tkinter"], capture_output=True
+    ).returncode != 0
+    has_chrome = _which("google-chrome") or _which("google-chrome-stable")
+    if not need_xvfb and not need_tk and has_chrome:
+        logger.info("系统依赖(Xvfb / tkinter / Chrome)均已就绪,跳过系统包安装")
+        return
+
+    mgr = _detect_pkg_mgr()
+    if mgr is None:
+        raise RuntimeError(
+            "未找到受支持的系统包管理器(apt-get/dnf/yum/zypper/pacman/apk),"
+            "无法自动安装 Xvfb/Chrome。请在该节点手动安装依赖,或改用 Debian/Ubuntu 节点。"
+        )
+    priv = _priv_prefix()
+    if priv is None:
+        raise RuntimeError(
+            "当前非 root 且无 sudo,无法安装系统依赖(Xvfb/Chrome)。"
+            "请用 root 运行节点 agent,或给运行用户配置免密 sudo(NOPASSWD)。"
+        )
+
+    logger.info(f"系统包管理器={mgr};先刷新软件源索引(全新机首装必需,规避 'Unable to locate package')...")
+    if not _refresh_pkg_index(mgr, priv, logger):
+        logger.warning("软件源刷新未成功(网络受限?),仍继续尝试安装(本地已有索引时可能可用)")
+
+    # 1) Chrome 运行库(best-effort:个别库缺失不致命,装 Chrome 本体时会再补齐依赖)
+    chrome_libs = _SYS_PKG_MAP["chrome_libs"].get(mgr, [])
+    if chrome_libs and (need_xvfb or not has_chrome):
+        logger.info("安装 Chrome 运行库(best-effort)...")
+        _dep_run(_pkg_install_cmd(mgr, priv, chrome_libs), logger, timeout=600)
+
+    # 2) Xvfb + tkinter —— 无头点击签到必需,装不上必须明确报错
+    essential: list[str] = []
+    if need_xvfb:
+        essential += _SYS_PKG_MAP["xvfb"].get(mgr, [])
+    if need_tk:
+        essential += _SYS_PKG_MAP["tk"].get(mgr, [])
+    if essential:
+        logger.info(f"检测到缺失系统依赖: {essential},正在安装...")
+        proc = _dep_run(_pkg_install_cmd(mgr, priv, essential), logger, timeout=600)
+        ok = proc is not None and proc.returncode == 0
+        if not ok and mgr == "apt-get" and _apt_enable_universe(priv, logger):
+            _refresh_pkg_index(mgr, priv, logger)
+            proc = _dep_run(_pkg_install_cmd(mgr, priv, essential), logger, timeout=600)
+            ok = proc is not None and proc.returncode == 0
+        if not ok:
+            raise RuntimeError(
+                f"系统依赖安装失败: {essential}(包管理器={mgr})。"
+                "常见原因:软件源不可达 / 该发行版包名不同 / 组件未启用。请手动安装后重试。"
+            )
+        if need_xvfb and not _which("Xvfb"):
+            raise RuntimeError("Xvfb 已尝试安装但仍不可用,无头节点无法启动 Chrome。")
+        logger.info("系统依赖安装完成")
+
+    # 3) Google Chrome 本体
+    if not has_chrome:
+        _install_chrome(mgr, priv, logger)
+
+
 def _ensure_dependencies(logger) -> None:
+    # Python 依赖(pip)—— 与发行版/出口无关
     required_packages = {"seleniumbase": "seleniumbase", "xvfbwrapper": "xvfbwrapper"}
     missing = [pkg for mod, pkg in required_packages.items() if importlib.util.find_spec(mod) is None]
     if missing:
@@ -132,39 +420,30 @@ def _ensure_dependencies(logger) -> None:
         ])
         logger.info("Python 依赖安装完成")
 
-    if sys.platform.startswith("linux"):
-        subprocess.run(
-            ["apt-get", "install", "-y", "-q",
-             "libnspr4", "libnss3", "libgbm1", "libasound2",
-             "libx11-xcb1", "libxcb-dri3-0", "libdrm2",
-             "libxcomposite1", "libxdamage1", "libxrandr2",
-             "libpango-1.0-0", "libcairo2", "libatspi2.0-0",
-             "fonts-liberation", "libvulkan1"],
-            capture_output=True,
-        )
-        system_pkgs: list[str] = []
-        if subprocess.run(["which", "Xvfb"], capture_output=True).returncode != 0:
-            system_pkgs.append("xvfb")
-        if subprocess.run(["python3", "-c", "import tkinter"], capture_output=True).returncode != 0:
-            system_pkgs += ["python3-tk", "python3-dev"]
-        if system_pkgs:
-            logger.info(f"检测到缺失系统依赖: {system_pkgs},正在安装...")
-            subprocess.check_call(["apt-get", "install", "-y"] + system_pkgs)
-            logger.info("系统依赖安装完成")
-        has_chrome = (
-            subprocess.run(["which", "google-chrome"], capture_output=True).returncode == 0
-            or subprocess.run(["which", "google-chrome-stable"], capture_output=True).returncode == 0
-        )
-        if not has_chrome:
-            logger.info("未检测到 Google Chrome,正在下载安装 Chrome Stable...")
+    # pyautogui —— uc_gui_click_captcha() 真实点击 Turnstile 的底层依赖(v1.7.3 提前装)。
+    # SeleniumBase 会在首次点击时按需 pip 安装它,但那条 pip **不带** --break-system-packages,
+    # 在 Debian 12+/Ubuntu 24.04 这类 PEP 668「externally-managed-environment」节点上会直接失败,
+    # 表现就是「每次点击都抛异常 → 一次都点不动 CF」。这里用兼容参数提前装好。
+    # best-effort:装不上不致命(SeleniumBase 仍会自己再试一次),但要留下明确日志。
+    if importlib.util.find_spec("pyautogui") is None:
+        logger.info("预装 pyautogui(uc_gui_click_captcha 真实点击 Turnstile 的底层依赖)...")
+        try:
             subprocess.check_call([
-                "bash", "-c",
-                "wget -q -O /tmp/chrome.deb "
-                "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb "
-                "&& apt-get install -y /tmp/chrome.deb"
+                sys.executable, "-m", "pip", "install",
+                "--break-system-packages", "--ignore-installed", "--quiet", "pyautogui",
             ])
-            logger.info("Google Chrome 安装完成")
+            logger.info("pyautogui 预装完成")
+        except Exception as exc:
+            logger.warning(
+                f"pyautogui 预装未成功({type(exc).__name__}: {exc});"
+                "SeleniumBase 仍会按需自装,若日志出现「Turnstile 点击调用异常」请优先查这里。"
+            )
 
+    # 系统依赖(仅 Linux 无头节点需要)
+    if sys.platform.startswith("linux"):
+        _ensure_linux_system_deps(logger)
+
+    # ChromeDriver(seleniumbase 自带下载,发行版无关)
     try:
         import seleniumbase
         sb_drivers_dir = Path(seleniumbase.__file__).parent / "drivers"
@@ -180,6 +459,272 @@ def _ensure_dependencies(logger) -> None:
 # ============================================================
 # 浏览器:Xvfb + UC,过 CF,保持存活
 # ============================================================
+@dataclass(frozen=True)
+class _CFPageState:
+    """一次 CF 页面快照。
+
+    ``cf_clearance`` 只说明浏览器 cookie jar 里存在同名 cookie,不说明服务端已经
+    接受它。是否通过必须以页面已离开挑战页为准。
+    """
+
+    html: str
+    title: str
+    clearance: str | None
+
+    @property
+    def challenge(self) -> bool:
+        return _is_cf_challenge_page(self.html, self.title)
+
+    @property
+    def blocked(self) -> bool:
+        return _is_cf_blocked_page(self.html, self.title)
+
+    @property
+    def transitional(self) -> bool:
+        """既没有挑战特征、又小得不像业务页 = 正在跳转的空壳,尚不能判定(v1.7.3)。
+
+        UC 导航/点击后有一瞬 ``page_source`` 是空文档或半截 HTML:没有 CF marker、
+        title 也为空,于是 ``not challenge`` 成立 —— 旧逻辑会当场宣布"CF 通过"并
+        立刻返回,一秒都不等,后续登录必然找不到 .login_submit。
+        真首页/真 /user/ 都 >100KB,这里给一个宽松下限,只把明显的空壳挡住。
+        """
+        return len(self.html or "") < _CF_MIN_REAL_PAGE_LEN and not self.blocked
+
+    @property
+    def passed(self) -> bool:
+        return not self.challenge and not self.transitional
+
+
+def _get_cf_clearance(driver) -> str | None:
+    """返回当前页面域下非空的 cf_clearance;读取失败视为不存在。"""
+    try:
+        for cookie in driver.get_cookies():
+            if cookie.get("name") == "cf_clearance" and cookie.get("value"):
+                return str(cookie["value"])
+    except Exception:
+        pass
+    return None
+
+
+def _read_cf_page_state(driver) -> _CFPageState:
+    try:
+        html = driver.page_source or ""
+    except Exception:
+        # UC 在断开/重连 CDP 的瞬间读 page_source 会抛异常。这不是失败,只是"此刻读不到":
+        # 交给 transitional 判定继续等下一次(旧版这里没保护,一次抖动就整轮判「浏览器过 CF 异常」)。
+        html = ""
+    try:
+        title = driver.title or ""
+    except Exception:
+        title = "?"
+    return _CFPageState(
+        html=html,
+        title=title,
+        clearance=_get_cf_clearance(driver),
+    )
+
+
+def _wait_for_cf_page_state(
+    driver,
+    wait_sec: int,
+    *,
+    quiet_sec: int = 9,
+    poll_interval: int = 3,
+) -> _CFPageState:
+    """先**完全静默**等 quiet_sec,再低频轮询页面状态,直到离开挑战页/终态封锁/超时。
+
+    ⚠️ 时序契约(v1.7.3,真机回归 run #10 后确立,别再改回去):
+    UC 模式下每一次 ``page_source`` / ``title`` / ``get_cookies`` 都会重新附着 CDP
+    (Runtime.enable),而 CF 的 challenge-platform 正是拿这个特征识别自动化 ——
+    v1.6.5 已明确记录「CDP 重连打断 CF 自动跳转」。
+    v1.7.2 把 v1.6.6 里"点击后 9 秒静默"换成"每 1 秒读 html+title+cookies"
+    (同一等待窗口约 36 次 CDP 往返、静默时间 0),Turnstile 从此一次都没过通。
+    所以:点击后先安静把时间让给 CF 自己跳转,静默期内**绝不碰 driver**;
+    之后也只低频轮询(默认 3 秒一次),不再每秒探页面。
+    """
+    quiet = max(0, min(int(quiet_sec), int(wait_sec)))
+    if quiet:
+        time.sleep(quiet)  # 静默窗口:不做任何 driver 调用,避免打断 CF 自动跳转
+    state = _read_cf_page_state(driver)
+    remaining = max(0, int(wait_sec) - quiet)
+    step = max(1, int(poll_interval))
+    while remaining > 0 and not (state.passed or state.blocked):
+        nap = min(step, remaining)
+        time.sleep(nap)
+        remaining -= nap
+        state = _read_cf_page_state(driver)
+    return state
+
+
+def _solve_cf_challenge(
+    driver,
+    logger,
+    *,
+    max_click_attempts: int = 4,
+    max_clearance_navigations: int = 3,
+    post_click_wait_sec: int = 12,
+    post_reload_wait_sec: int = 8,
+) -> _CFPageState:
+    """点击 Turnstile / 带 clearance 导航,直到**页面**离开挑战页。
+
+    三条契约,少一条真机就过不了(每条都是一次真机事故换来的):
+
+    契约一(v1.7.2):**cookie 存在永远不直接返回成功。** CF 可能留下旧值、发出尚未被当前
+    请求接受的值,或在 UC 重连后再次要求交互;页面状态才是唯一事实源。
+
+    契约二(v1.7.3):**点击后必须静默等待**(见 _wait_for_cf_page_state)。期间零 driver
+    调用,否则 CDP 反复附着会让 Turnstile 判定失败。
+
+    契约三(v1.7.4,真机 run 12 教训):**拿到"新发"的 cf_clearance 时,立刻带着它导航首页,
+    不要再点。** clearance 是 CF 在挑战**通过后**才下发的凭证 —— 到手即说明服务端已认;
+    页面还卡在 "Just a moment" 只是因为最后那一跳由挑战页自己的 JS 完成,而 UC 反检测的
+    CDP 断开重连恰好打断了它(v1.6.5 已记录)。此时 cookie jar 是好的、页面是坏的,正解是
+    自己走这一跳(v1.1.0/v1.6.5/v1.6.6 的制胜动作,run 122 靠它成功)。
+    v1.7.3 为了纠正 v1.7.2 的"cookie 存在就 reload"而**禁掉了点击之间的一切导航**,
+    结果 run 12 连拿 7 张新凭证却一张都没用,9 次点击全废(见 08:02-08:04 日志)。
+    所以按**凭证是否新发**分流,而不是一刀切:
+      · 新发 clearance + 仍在挑战页 → 带它导航首页(每个值只用一次,用过即入 used)
+      · 无 clearance / 与上次同值(陈旧)→ 这次点击没被接受 → 再点一次
+      · 页面已离开挑战页 → 通过
+    "每个值只用一次"是防 v1.7.2 空转的关键:一个值没能把我们送进门,就不再拿它试第二次。
+
+    预算(别随手放大,Turnstile 点击次数会消耗出口 IP 信任分):最坏 4 次点击 × 12s +
+    3 次导航 × 8s ≈ 72s,加首页 15s 初始评估 ≈ 87s。
+    """
+
+    def _renavigate(reason: str) -> _CFPageState:
+        """带当前 cookie 主动导航首页;终态封锁页直接抛,其余返回导航后的页面状态。"""
+        logger.info(reason)
+        try:
+            driver.uc_open_with_reconnect(HOME_URL, reconnect_time=4)
+            st = _wait_for_cf_page_state(driver, post_reload_wait_sec)
+        except Exception as exc:
+            logger.warning(f"重新导航异常(回到点击流程): {type(exc).__name__}: {exc}")
+            st = _read_cf_page_state(driver)
+        if st.blocked:
+            raise JmCloudflareBlocked(
+                f"重新导航后进入 CF 终态封锁页(title={st.title!r} page_len={len(st.html)})",
+                stage="open_pass_cf",
+            )
+        return st
+
+    state = _read_cf_page_state(driver)
+    if state.blocked:
+        raise JmCloudflareBlocked(
+            f"进入 CF 终态封锁页(title={state.title!r} page_len={len(state.html)})",
+            stage="open_pass_cf",
+        )
+    if state.passed:
+        return state
+
+    clicks = 0
+    navs = 0
+    used: set[str] = set()  # 已经"拿去敲过门"的 clearance 值,不再重复使用
+
+    # 每步二选一:有未用过的新凭证就去敲门,否则点一次。步数上限纯属防御。
+    for _ in range(max_click_attempts + max_clearance_navigations + 2):
+        # ① 手上有未用过的 clearance → 立刻带它进首页(契约三)
+        if (
+            state.clearance
+            and state.clearance not in used
+            and navs < max_clearance_navigations
+        ):
+            used.add(state.clearance)
+            navs += 1
+            state = _renavigate(
+                f"拿到未使用过的 cf_clearance(第 {navs}/{max_clearance_navigations} 次),"
+                f"页面仍={state.title!r} len={len(state.html)} → 挑战已通过,"
+                "带着它主动导航首页补上被 CDP 重连打断的最后一跳..."
+            )
+            if state.passed:
+                logger.info(
+                    f"✓ 带 cf_clearance 导航首页成功(第 {navs} 次),已进入真实首页"
+                    f"(title={state.title!r} page_len={len(state.html)})"
+                )
+                return state
+            logger.info(
+                f"该 clearance 未被放行(导航后仍={state.title!r} len={len(state.html)}),"
+                "不再复用此值,回到点击流程重新拿一张。"
+            )
+            continue
+
+        # ② 没有可用凭证 → 点击(点击预算用尽则收尾)
+        if clicks >= max_click_attempts:
+            break
+        before_cookie = state.clearance
+        clicks += 1
+        logger.info(
+            f"第 {clicks}/{max_click_attempts} 次点击 CF Turnstile"
+            f"(挑战页仍在,cf_clearance cookie="
+            f"{'存在但已用过' if before_cookie else '不存在'})..."
+        )
+        try:
+            driver.uc_gui_click_captcha()
+        except Exception as exc:
+            logger.warning(
+                f"第 {clicks} 次 Turnstile 点击调用异常(继续观察页面): "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+        # 点击后静默等待,期间不碰 driver(契约二)
+        state = _wait_for_cf_page_state(driver, post_click_wait_sec)
+        if state.blocked:
+            raise JmCloudflareBlocked(
+                f"点击后进入 CF 终态封锁页(title={state.title!r} page_len={len(state.html)})",
+                stage="open_pass_cf",
+            )
+        if state.passed:
+            logger.info(f"✓ 第 {clicks} 次点击后页面已直接离开 CF 挑战页")
+            return state
+        if state.clearance and state.clearance not in used:
+            logger.info(
+                f"第 {clicks} 次点击拿到**新发**的 cf_clearance(页面仍={state.title!r} "
+                f"len={len(state.html)})→ 下一步带它导航首页,不再点击。"
+            )
+        elif state.clearance:
+            logger.info(
+                f"第 {clicks} 次点击后 cf_clearance 仍是已用过的旧值"
+                "(说明这次点击未被接受),继续点击换一张。"
+            )
+        else:
+            logger.info(
+                f"第 {clicks} 次点击后页面仍是 CF 挑战页且未拿到 cf_clearance,继续点击。"
+            )
+
+    raise JmCloudflareBlocked(
+        f"共 {clicks} 次点击 + {navs} 次带 clearance 导航后仍停在 CF 挑战页"
+        f"(title={state.title!r} page_len={len(state.html)} "
+        f"cf_clearance_cookie={'有但均未获放行' if state.clearance else '始终未下发'})",
+        stage="open_pass_cf",
+    )
+
+def _log_click_capability(logger) -> None:
+    """开浏览器前自检"能不能真的点下去",把不可点的原因写进日志(v1.7.3)。
+
+    uc_gui_click_captcha() 是靠 pyautogui 在 Xvfb 上做真实鼠标点击的。若 pyautogui 不可用
+    (PEP 668 节点装不上 / 缺 tkinter / 没有 DISPLAY),点击会次次抛异常,日志表现是
+    "点了 N 次但一次都没过" —— 与"IP 被 CF 循环挑战"长得一模一样,极易误判。
+    这里提前把二者区分开:自检失败就是环境问题,与出口 IP 无关。
+
+    ⚠️ 本函数被 _open_browser_pass_cf 调用。2026-08-19 曾因批量替换 _solve_cf_challenge
+    时区间取到 _open_browser_pass_cf 为止,把夹在中间的本函数一起删掉 → 真机 NameError。
+    py_compile 查不出这类错(NameError 是运行时的),已加 AST 测试兜底。
+    """
+    display = os.environ.get("DISPLAY") or "(未设置)"
+    try:
+        import pyautogui  # noqa: PLC0415
+        logger.info(
+            f"点击能力自检 OK:DISPLAY={display},pyautogui 可用(可真实点击 Turnstile)"
+        )
+    except Exception as exc:
+        logger.error(
+            f"点击能力自检失败:DISPLAY={display},pyautogui 不可用"
+            f"({type(exc).__name__}: {exc})。uc_gui_click_captcha 靠它在 Xvfb 上做真实鼠标点击,"
+            "此时每次点击都会失败 —— 这是**环境问题,与出口 IP 无关**,"
+            "别误判成「IP 被 CF 循环挑战」。请确认 python3-tk / python3-xlib 已装(本脚本会自动装)。"
+        )
+
+
 def _open_browser_pass_cf(logger, context, proxy: str | None = None):
     """打开 Xvfb + Chrome UC,导航首页过 CF Turnstile,返回 (driver, vdisplay)。失败 raise。"""
     from xvfbwrapper import Xvfb
@@ -189,6 +734,7 @@ def _open_browser_pass_cf(logger, context, proxy: str | None = None):
     vdisplay = Xvfb(width=1280, height=800)
     vdisplay.start()
     os.environ["DISPLAY"] = f":{vdisplay.new_display}"
+    _log_click_capability(logger)
 
     driver_kwargs: dict[str, Any] = {"uc": True, "headless": False}
     if proxy:
@@ -201,59 +747,13 @@ def _open_browser_pass_cf(logger, context, proxy: str | None = None):
         logger.info(f"导航首页过 CF: {HOME_URL}")
         driver.uc_open_with_reconnect(HOME_URL, reconnect_time=4)
 
-        def get_cf() -> str | None:
-            for c in driver.get_cookies():
-                if c["name"] == "cf_clearance":
-                    return c["value"]
-            return None
-
         logger.info("等待 CF 后台完成初始评估(15 秒)...")
         time.sleep(15)
-        passed = bool(get_cf())
-        for attempt in range(5):
-            if passed:
-                break
-            logger.info(f"第 {attempt + 1} 次尝试点击 CF Turnstile...")
-            try:
-                driver.uc_gui_click_captcha()
-            except Exception:
-                pass
-            time.sleep(9)
-            if get_cf():
-                passed = True
-                break
-            logger.info(f"第 {attempt + 1} 次未获取到 cf_clearance,继续重试...")
-
-        # 拿到 cf_clearance 后,页面常卡在 "Just a moment"(点击 captcha 的 CDP 重连打断了 CF 自动跳转,
-        # 被动等不来)。借鉴 v1.1.0:拿到 clearance 就主动带着它重新导航首页(真浏览器+有效 cookie → CF 放行真首页)。
-        # Attention Required/封锁是终态(IP 被挡),reload 也没用 → 立即判失败回退本机,不浪费时间。
-        html = driver.page_source or ""
-        try:
-            ctitle = driver.title
-        except Exception:
-            ctitle = "?"
-        reload_n = 0
-        while (passed and _is_cf_challenge_page(html, ctitle)
-               and not _is_cf_blocked_page(html, ctitle) and reload_n < 3):
-            reload_n += 1
-            logger.info(f"已拿 cf_clearance 但页面仍={ctitle!r} len={len(html)},主动重新导航首页(第{reload_n}次,带 clearance 进真首页)...")
-            try:
-                driver.uc_open_with_reconnect(HOME_URL, reconnect_time=4)
-                time.sleep(5)
-            except Exception as exc:
-                logger.warning(f"重新导航异常(继续): {exc}")
-            try:
-                html = driver.page_source or ""
-                ctitle = driver.title
-            except Exception:
-                break
-        if _is_cf_challenge_page(html, ctitle):
-            raise JmCloudflareBlocked(
-                f"停在 CF 拦截/挑战页(title={ctitle!r} page_len={len(html)} cf_clearance={'有' if passed else '无'} reloads={reload_n})",
-                stage="open_pass_cf",
-            )
+        state = _solve_cf_challenge(driver, logger)
         logger.info(
-            f"✓ CF 通过(cf_clearance={'有' if passed else '无但非拦截页'} title={ctitle!r} page_len={len(html)} reloads={reload_n}),浏览器保持存活"
+            f"✓ CF 通过(页面已离开挑战页,cf_clearance cookie="
+            f"{'存在' if state.clearance else '不存在'} title={state.title!r} "
+            f"page_len={len(state.html)}),浏览器保持存活"
         )
         try:
             logger.info(f"UA: {driver.execute_script('return navigator.userAgent')[:60]}...")
@@ -543,10 +1043,31 @@ def _genuine_login(driver, username: str, password: str, logger) -> None:
     time.sleep(5.0)
 
 
+def _looks_like_error_page(html: str) -> bool:
+    """判断是否 JM 服务端错误页(/user/ 5xx:500 空响应 / 极短错误页,浏览器渲染成"当前无法处理此请求")。
+
+    真实 /user/ 业务页 >100KB 且含 data-dailyid / login-bouns / bouns-popup;
+    5xx 错误页 body 极短(500 空响应渲染)且无这些业务元素。体积 + 业务元素双守卫,避免误判。
+    """
+    low = (html or "").lower()
+    if any(k in low for k in ("data-dailyid", "login-bouns", "bouns-popup")):
+        return False  # 含业务元素 = 正常登录态页,绝不是错误页
+    n = len(low)
+    if n < 4000:
+        return True  # 正常 /user/ 页几十~几百 KB;<4KB 基本是 5xx 空响应/错误页
+    if any(k in low for k in (
+        "无法处理此请求", "unable to handle", "currently unable",
+        "internal server error", "500 internal", "502 bad gateway",
+        "503 service", "504 gateway", "gateway time-out",
+    )):
+        return True
+    return False
+
+
 def _goto_user_and_get_daily_id(driver, logger) -> str:
     """导航 /user/(genuine),确认登录态并取 daily_id。
 
-    raise JmCloudflareBlocked / JmLoginFailed(未登录态)。
+    raise JmCloudflareBlocked / JmUserPageUnavailable(/user/ 5xx→保底) / JmLoginFailed(真未登录)。
     """
     logger.info(f"导航 {USER_URL}(验证登录态 + 取 daily_id)...")
     try:
@@ -565,7 +1086,15 @@ def _goto_user_and_get_daily_id(driver, logger) -> str:
     if m:
         logger.info(f"✓ 已登录(/user/ 含 data-dailyid={m.group(1)})")
         return m.group(1)
-    # 未登录:可能账密错,或登录没生效
+    # 无 data-dailyid:先区分「/user/ 服务端 5xx 错误页」与「真未登录」
+    if _looks_like_error_page(html):
+        snippet = re.sub(r"\s+", " ", html[:200])
+        logger.warning(f"/user/ 返回服务端错误页(len={len(html)},疑似 JM 5xx),将保底改用首页签到")
+        raise JmUserPageUnavailable(
+            "/user/ 返回 JM 服务端错误页(5xx,与登录态无关)",
+            stage="user_page_5xx", page_len=len(html), page_head=snippet,
+        )
+    # 页面正常加载但无 data-dailyid → 才是真未登录(账密错/登录没生效)
     logged_markers = ("logout" in html.lower()) or ("userdetails" in html.lower())
     snippet = re.sub(r"\s+", " ", html[:300])
     raise JmLoginFailed(
@@ -592,8 +1121,8 @@ def _read_sign_button_state(driver, logger) -> tuple[bool, str]:
         return False, ""
 
 
-def _genuine_sign(driver, daily_id: str, logger) -> dict[str, Any]:
-    """显示签到弹窗 → 若未签则真实点击签到 → 重载 /user/ 读结果。
+def _genuine_sign(driver, daily_id: str, logger, recheck_url: str = USER_URL) -> dict[str, Any]:
+    """显示签到弹窗 → 若未签则真实点击签到 → 重载 recheck_url(默认 /user/)读结果。
 
     return: {"category": "signed_now"|"already_signed_today", "detail": ...}
     raise JmSignEndpointError / JmCloudflareBlocked。
@@ -613,20 +1142,20 @@ def _genuine_sign(driver, daily_id: str, logger) -> dict[str, Any]:
         raise JmSignEndpointError("点击签到按钮失败", stage="click_sign")
     time.sleep(4.0)
 
-    # 重载 /user/,让页面 singFun 重跑;已签则按钮会被禁用/文字变「已簽到」
-    logger.info("重载 /user/ 确认签到结果...")
+    # 重载确认签到结果(recheck_url:正常 /user/;/user/ 5xx 保底时传首页 /);已签则按钮禁用/文字变「已簽到」
+    logger.info(f"重载确认签到结果({recheck_url})...")
     try:
-        driver.uc_open_with_reconnect(USER_URL, reconnect_time=3)
+        driver.uc_open_with_reconnect(recheck_url, reconnect_time=3)
         time.sleep(2.0)
     except Exception as exc:
-        logger.warning(f"重载 /user/ 异常(用当前页判定): {exc}")
+        logger.warning(f"重载 {recheck_url} 异常(用当前页判定): {exc}")
     html = driver.page_source or ""
     try:
         _t2 = driver.title
     except Exception:
         _t2 = ""
     if _is_cf_challenge_page(html, _t2):
-        raise JmCloudflareBlocked("重载 /user/ 被 CF 拦", stage="recheck_sign")
+        raise JmCloudflareBlocked(f"重载 {recheck_url} 被 CF 拦", stage="recheck_sign")
     _js_show_modal(driver, SEL_SIGN_POPUP, logger)
     time.sleep(1.5)
     already2, text2 = _read_sign_button_state(driver, logger)
@@ -660,8 +1189,46 @@ def _chunked_sleep(total_sec: int, chunk: int = 30) -> None:
 # 一次完整尝试:开浏览器过 CF → 账密登录 → 签到 → 关浏览器
 # 出口策略:配了 proxy 先走 proxy,被 CF 拦/页面加载不出/网络错 → 自动回退本机 VPS IP 直连
 # ============================================================
+def _get_daily_id_from_home(driver, logger) -> str:
+    """/user/ 不可用时的保底:导航首页(/)取 data-dailyid + 验证登录态。
+
+    首页 DOM 同样含 data-dailyid / #bouns-popup / .login-bouns(2026 HAR 证实)。
+    拿到 data-dailyid → 返回;没有但含登录态标志(logout/签到按钮) → 返回 ''(签到不强依赖 daily_id,
+    历史 v1.1.0 空 body 亦可签,服务器靠 session 自推);都没有 → 才判真未登录 JmLoginFailed。
+    """
+    logger.info("保底:导航首页(/)取 data-dailyid + 验证登录态(绕开 5xx 的 /user/)...")
+    try:
+        driver.uc_open_with_reconnect(HOME_URL, reconnect_time=3)
+        time.sleep(2.0)
+    except Exception as exc:
+        logger.warning(f"保底导航首页异常(继续): {exc}")
+    html = driver.page_source or ""
+    try:
+        _t = driver.title
+    except Exception:
+        _t = ""
+    if _is_cf_challenge_page(html, _t):
+        raise JmCloudflareBlocked("保底导航首页被 CF 拦", stage="home_fallback")
+    m = re.search(r'data-dailyid=["\'](\d+)["\']', html)
+    if m:
+        logger.info(f"✓ 保底:首页确认登录态(data-dailyid={m.group(1)})")
+        return m.group(1)
+    if ("logout" in html.lower()) or ("userdetails" in html.lower()) or ("login-bouns" in html):
+        logger.info("✓ 保底:首页含登录态标志(无 dailyid 但有 logout/签到入口),继续签到")
+        return ""
+    # 首页也非登录态 → 登录是真失败了(账密错/登录没生效),非 /user/ 故障
+    raise JmLoginFailed(
+        "保底:首页仍非登录态(登录可能真失败,非 /user/ 故障)",
+        stage="verify_login_home", logged_markers=False,
+    )
+
+
 def _attempt_via_outlet(config: dict, context: Any, logger, proxy: str | None) -> RunResult:
-    """用指定出口(proxy 或 None=本机直连)完整跑一次:过 CF → 登录 → 签到。"""
+    """用指定出口(proxy 或 None=本机直连)完整跑一次:过 CF → 登录 → 签到。
+
+    签到复检默认走 /user/;若 /user/ 服务端 5xx(JmUserPageUnavailable),
+    自动保底改用首页(/)完成签到(首页同样含签到弹窗/按钮/登录态)。
+    """
     username = (config.get("username") or "").strip()
     password = (config.get("password") or "").strip()
     outlet_tag = proxy or "vps-direct"
@@ -670,14 +1237,20 @@ def _attempt_via_outlet(config: dict, context: Any, logger, proxy: str | None) -
     try:
         driver, vdisplay = _open_browser_pass_cf(logger, context, proxy)
         _genuine_login(driver, username, password, logger)
-        daily_id = _goto_user_and_get_daily_id(driver, logger)
-        result = _genuine_sign(driver, daily_id, logger)
+        try:
+            daily_id = _goto_user_and_get_daily_id(driver, logger)
+            result = _genuine_sign(driver, daily_id, logger, recheck_url=USER_URL)
+            via = "user_page"
+        except JmUserPageUnavailable as exc:
+            logger.warning(f"⚠️ /user/ 页面 JM 服务端不可用({exc}) → 保底改用首页签到...")
+            daily_id = _get_daily_id_from_home(driver, logger)
+            result = _genuine_sign(driver, daily_id, logger, recheck_url=HOME_URL)
+            via = "homepage_fallback"
         cat = result.get("category", "signed_now")
-        if cat == "already_signed_today":
-            return RunResult(success=True, message=f"今日已签到过了: {result.get('detail','')}",
-                             data={"category": cat, "outlet": outlet_tag, **result})
-        return RunResult(success=True, message=f"签到成功: {result.get('detail','')}",
-                         data={"category": cat, "outlet": outlet_tag, **result})
+        detail = result.get("detail", "")
+        prefix = "今日已签到过了" if cat == "already_signed_today" else "签到成功"
+        return RunResult(success=True, message=f"{prefix}: {detail}",
+                         data={"category": cat, "outlet": outlet_tag, "via": via, **result})
     finally:
         _quit_browser(driver, vdisplay)
 
@@ -731,7 +1304,13 @@ def run(config: dict, context: Any) -> RunResult:
         logger.info(f"trigger_type=manual(用户立即触发)→ 跳过 random_delay({delay}s)立即开始")
         delay = 0
     instance_timeout = int(getattr(context, "timeout_sec", 0) or 0)
-    estimated_budget = 180 + (max_retries - 1) * retry_interval
+    # 单次业务耗时上限(用于把 random_delay cap 在不会被 timeout 强杀的范围内)。
+    # 一个出口最坏:CF ≈139s(见 _solve_cf_challenge 预算)+ 登录 ≈25s + 签到 ≈15s ≈ 180s;
+    # 配了 proxy 时单次 attempt 内还会回退本机再跑一遍 → ×2 ≈ 360s。取 360 覆盖最坏路径。
+    # (v1.7.3 修:原值 180 只够单出口且是旧 CF 预算,配代理时估不足,delay cap 会放得过宽。)
+    single_outlet_budget = 180
+    outlet_factor = 2 if (config.get("proxy") or "").strip() else 1
+    estimated_budget = single_outlet_budget * outlet_factor + (max_retries - 1) * retry_interval
     safe_budget = max(0, instance_timeout - estimated_budget)
     if instance_timeout > 0 and delay > safe_budget:
         original = delay
@@ -752,9 +1331,14 @@ def run(config: dict, context: Any) -> RunResult:
 
     try:
         _ensure_dependencies(logger)
-    except subprocess.CalledProcessError as exc:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        logger.error(f"依赖安装失败(命令执行失败): {exc}")
+        return RunResult(success=False, message=f"依赖安装失败(某条安装命令执行失败,详见日志): {exc}")
+    except RuntimeError as exc:
+        # _ensure_dependencies 主动抛的可操作错误(无包管理器 / 非 root 无 sudo / Xvfb 装不上 / Chrome 下载失败等),
+        # 消息本身即处理指引,直接透传给用户(不再套"可能权限不足"这类误导性猜测)。
         logger.error(f"依赖安装失败: {exc}")
-        return RunResult(success=False, message=f"依赖安装失败(可能权限不足或网络问题): {exc}")
+        return RunResult(success=False, message=f"依赖安装失败: {exc}")
 
     last_exc: Exception | None = None
     for attempt in range(1, max_retries + 1):
@@ -764,7 +1348,8 @@ def run(config: dict, context: Any) -> RunResult:
         except JmLoginFailed as exc:
             logger.error(f"登录失败(疑似账密错),无重试: {exc}")
             return RunResult(success=False, message=str(exc), data={"category": "login_failed", **exc.to_data()})
-        except (JmCloudflareBlocked, JmLoginEndpointError, JmSignEndpointError, JmNetworkError) as exc:
+        except (JmCloudflareBlocked, JmLoginEndpointError, JmSignEndpointError,
+                JmNetworkError, JmUserPageUnavailable) as exc:
             last_exc = exc
             logger.error(f"第 {attempt} 次失败({type(exc).__name__}): {exc}")
         except Exception as exc:

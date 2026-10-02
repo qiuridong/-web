@@ -1,7 +1,7 @@
 slug: jmcomic
 name: 禁漫天堂(JMComic)每日签到
 description: |
-  https://18comic.vip 每日签到 — **全程真浏览器(账密登录 + 真实点击签到)**(v1.6.2)。
+  https://18comic.vip 每日签到 — **全程真浏览器(账密登录 + 真实点击签到)**(v1.7.4,新发 clearance 立即带它进首页)。
 
   ## 工作原理(v1.6.1)
   1. Xvfb 虚拟屏 + Chrome UC 导航首页过 Cloudflare Turnstile(无头服务器靠 Xvfb;过 CF 用 uc_gui_click_captcha)
@@ -29,16 +29,47 @@ description: |
   - CF 拦截页检测扩到 "Attention Required"/"you have been blocked"/1020(原只认 "Just a moment")。
   - 重导航补一次 Turnstile 点击;过 CF 阶段输出 title/page_len 诊断。
 
+  ## v1.7.2 CF 通过状态修复
+  - `cf_clearance` cookie **只作诊断**,不再单独代表挑战通过;页面仍显示 `Just a moment`/Turnstile 时继续点击。
+  - 每次点击后最多主动重导航一次;重导航仍回挑战页则重新点击,避免“cookie 存在→连续 reload→误报已通过”。
+  - 只有页面真正离开挑战页才记录 `CF 通过`,因此实时日志与失败截图保持一致。
+
+  ## v1.7.3 CF 点击时序修复(真机 run #10 连续 5 次点击无一被接受)
+  - **恢复点击后的静默窗口**:点击 Turnstile 后先完全静默 9 秒(期间不做任何 driver 调用),
+    再以 3 秒间隔低频轮询。v1.7.2 改成每秒读 `page_source`+`title`+`get_cookies`(同一窗口约 36 次
+    CDP 往返、静默 0 秒),而 UC 模式每次读属性都会重新附着 CDP —— 正是 CF 识别自动化的特征
+    (v1.6.5 已记录「CDP 重连打断 CF 自动跳转」)。
+  - **重新导航不再夹在点击之间**:`uc_open_with_reconnect` 是全新导航 → 服务端发全新挑战,
+    当次点击进度全部作废。改为外层换挑战 / 内层在同一挑战上连续点击,reload 只在轮次之间做(预算 2 次)。
+  - 导航途中的空壳页(<5KB、无 CF marker、title 空)不再被判为「CF 通过」。
+  - 依赖:`page_source` 加异常保护;tkinter 探测改用 `sys.executable`(venv 节点会探错解释器);
+    提前用 `--break-system-packages` 预装 `pyautogui`(SeleniumBase 按需装的那条 pip 不带该参数,
+    PEP 668 节点会失败 → 表现为一次都点不动)。
+
+  ## v1.7.4 新发 clearance 立即导航(真机 run 12:9 次点击拿到 7 张新凭证却一张没用)
+  - `cf_clearance` 是 CF 在挑战**通过后**才下发的凭证:到手即说明服务端已认这次挑战。
+    页面还卡 `Just a moment` 只是最后那一跳由挑战页自己的 JS 完成,而 UC 反检测的
+    CDP 断开重连恰好打断了它(v1.6.5 已记录)。此时 **cookie jar 是好的、页面是坏的**。
+  - 因此按**凭证是否新发**分流,不再一刀切:新发 → 立刻带它导航首页补这一跳
+    (v1.1.0/v1.6.5/v1.6.6 制胜动作,run 122 靠它成功);陈旧/无 → 再点一次换一张。
+  - 每个 clearance 值只敲门一次(用过即记入 used):既恢复制胜路径,又不会重演 v1.7.2
+    「cookie 存在就反复 reload」的 reloads=5 空转。
+  - v1.7.3 的静默窗口与空壳页守卫保持不变。
+
   ## 资源占用(运行时)
   - 内存:~1.5 GB 峰值(Chrome);单次耗时 60-120 秒(等 CF + 登录 + 签到);首次部署额外 ~30s 装依赖
 
   ## 部署节点要求(⚠️ 重要)
-  - **Linux 节点 + root/sudo 权限**(自动装 xvfb / Chrome / chromedriver)
+  - **Linux 节点 + root(或免密 sudo)**(自动装 xvfb / Chrome / chromedriver)
   - 磁盘 ≥ 500 MB / 内存 ≥ 1.5 GB / Python 3.10+
   - **不能在主面板 Docker 容器里跑**(没 Chrome 环境),需远程 agent 派发到 host Linux 节点
+  - **全新 VPS 开箱即装(v1.7.1)**:装系统包前自动 `apt-get update`(规避全新机 `E: Unable to locate package`)+
+    多发行版适配(apt/dnf/yum/zypper/pacman/apk,自动按发行版包名装 Xvfb/tkinter/Chrome)+ 非 root 自动 sudo。
+    仅 apt(Debian/Ubuntu)与 dnf/yum/zypper(RHEL 系/openSUSE)能自动装 Chrome;Arch/Alpine 需先手动装 chromium。
 
   ## 失效信号 → 处理
-  - `登录失败(疑似账密错)/ 登录后 /user/ 仍非登录态` → 核对用户名密码;或看 data_dir 截图确认登录模态框/按钮是否正常
+  - `登录失败(疑似账密错)/ 登录后仍非登录态` → 核对用户名密码;或看 data_dir 截图确认登录模态框/按钮是否正常
+    (注:`/user/` 页面 JM 服务端 5xx 已由 v1.7.0 自动首页保底,不再误判为账密错 —— 这类是 JM 网站故障,非账密问题)
   - `填写登录表单失败(模态框/输入框未就绪)` → 页面结构可能变化(选择器 #login_username_/.login_submit 失效),需更新选择器
   - `点击签到后未检测到已签状态` → 签到按钮 .login-bouns 选择器或弹窗结构变化,或点击未触发(看截图)
   - `停在 CF 挑战页(未过 Turnstile)` → 普通浏览的 CF 都过不了(IP 信任分极低 / CF 升级),换节点 IP 或挂干净代理
@@ -47,8 +78,10 @@ description: |
   ## 与 host 原脚本协同
   - **强烈建议停掉 host crontab 上的旧 JMComic 脚本**,避免双调用消耗 IP 信任分
 
-version: 1.6.6
-author: yunkelai (6-18 v1.6.6:点击加JS兜底绕过不可见)
+version: 1.7.4
+# ⚠️ author 有 64 字符上限(Manifest 模型校验),别把版本履历堆到这里 —— 超限会导致
+# 面板扫描时 manifest 校验失败、进而把脚本判为「磁盘缺失」并禁用。履历写 README/脚本头。
+author: yunkelai (8-19 v1.7.4:新发 clearance 立即导航)
 homepage: https://18comic.vip
 
 default_cron: "0 1 * * *"      # UTC 01:00 = 北京 09:00 + random_delay 0~3600s = 09:00-10:00 窗口
