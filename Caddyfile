@@ -48,7 +48,8 @@
     handle /openapi.json {
         reverse_proxy backend:8000
     }
-    handle /health {
+    @health path /health /ready
+    handle @health {
         reverse_proxy backend:8000
     }
     handle /docs* {

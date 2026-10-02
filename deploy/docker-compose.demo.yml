@@ -1,0 +1,30 @@
+services:
+  backend-demo:
+    image: signin-panel-backend:latest
+    container_name: signin-panel-backend-demo
+    restart: unless-stopped
+    init: true
+    environment:
+      - TZ=Asia/Shanghai
+      - ENVIRONMENT=production
+      - COOKIE_SECURE=true
+      - DATABASE_URL=sqlite:////app/data/db.sqlite3
+      - SCHEDULER_DB_URL=sqlite:////app/data/scheduler.db
+      - ENCRYPTION_KEY_PATH=/app/data/encryption.key
+      - LOG_LEVEL=INFO
+      - WORKERS=1
+      - SCRIPTS_DIR=/app/scripts
+    volumes:
+      - ./demo/data:/app/data
+      - ./scripts:/app/scripts:ro
+      - ./demo/logs:/app/logs
+    expose:
+      - "8000"
+    mem_limit: 512m
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=3)\" || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 40s

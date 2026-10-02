@@ -41,7 +41,7 @@ services:
     mem_limit: 1g                            # 整容器内存上限
     pids_limit: 1024                         # 防 fork bomb
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; urllib.request.urlopen('http://localhost:8000/health',timeout=3) or sys.exit(0)\" || exit 1"]
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; urllib.request.urlopen('http://localhost:8000/ready',timeout=3) or sys.exit(0)\" || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

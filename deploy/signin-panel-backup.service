@@ -1,0 +1,13 @@
+[Unit]
+Description=Create an online backup of signin-panel
+Requires=docker.service
+After=docker.service signin-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/backup-signin-panel
+User=root
+Group=root
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

@@ -150,7 +150,7 @@ $DC up -d
 
 echo -n "  等待后端就绪"
 for _ in $(seq 1 30); do
-  if $DC exec -T backend python -c "import urllib.request;urllib.request.urlopen('http://localhost:8000/health',timeout=3)" >/dev/null 2>&1; then
+  if $DC exec -T backend python -c "import urllib.request;urllib.request.urlopen('http://localhost:8000/ready',timeout=3)" >/dev/null 2>&1; then
     echo " ✓"; break
   fi
   echo -n "."; sleep 2

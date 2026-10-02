@@ -1,0 +1,59 @@
+# 独立演示站：与主站共用静态前端，但 API、数据库和加密密钥完全隔离。
+test.179.253.254.111.sslip.io {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "geolocation=(), camera=(), microphone=()"
+        -Server
+    }
+
+    # 公共演示账户只允许浏览。登录/登出保留，其余写操作统一拒绝，
+    # 防止访客改密码、删除模板数据、上传脚本或触发真实任务。
+    @demo_write {
+        path /api/*
+        method POST PUT PATCH DELETE
+        not path /api/v1/auth/login /api/v1/auth/logout
+    }
+    handle @demo_write {
+        respond `{"detail":"演示账户为只读模式"}` 403
+    }
+
+    handle /api/* {
+        reverse_proxy backend-demo:8000 {
+            flush_interval -1
+            transport http {
+                read_timeout 24h
+                write_timeout 24h
+                dial_timeout 10s
+            }
+        }
+    }
+
+    handle /openapi.json {
+        reverse_proxy backend-demo:8000
+    }
+    @health path /health /ready
+    handle @health {
+        reverse_proxy backend-demo:8000
+    }
+    handle /docs* {
+        reverse_proxy backend-demo:8000
+    }
+
+    handle {
+        root * /srv
+        @assets path /assets/*
+        header @assets Cache-Control "public, max-age=31536000, immutable"
+        try_files {path} /index.html
+        file_server
+    }
+
+    log {
+        output stdout
+        format console
+        level INFO
+    }
+}

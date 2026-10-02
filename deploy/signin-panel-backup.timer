@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily signin-panel backup timer
+
+[Timer]
+OnCalendar=*-*-* 18:30:00 UTC
+Persistent=true
+RandomizedDelaySec=15m
+Unit=signin-panel-backup.service
+
+[Install]
+WantedBy=timers.target
