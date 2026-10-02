@@ -31,7 +31,10 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
+import tempfile
+import re
 import shutil
 import signal
 import subprocess
@@ -59,7 +62,7 @@ except ImportError:
 # ============================================================
 # 常量
 # ============================================================
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "1.4.0"
 DEFAULT_CONFIG_PATH = "/etc/signin-agent/config.yaml"
 RESULT_MARKER = "__RUN_RESULT__"
 
@@ -73,6 +76,9 @@ POLL_RETRY_MAX_SEC = 60
 
 # 心跳间隔
 HEARTBEAT_INTERVAL_SEC = 30
+# 心跳失败后快速重试:等几秒再补发一次(跨洋链路单次抖动补偿,
+# 否则 last_seen_at 空洞 ≥60s,面板 UI 会闪"离线"误报)
+HEARTBEAT_RETRY_DELAY_SEC = 5
 
 # stdout 增量上报频率(每多少 ms 一批,避免高频请求)
 STDOUT_FLUSH_INTERVAL_MS = 1500
@@ -82,6 +88,70 @@ STDOUT_BATCH_MAX_LINES = 50
 
 # 子进程最大 timeout(从 task.timeout_sec 拿,这里是 fallback)
 TASK_TIMEOUT_FALLBACK_SEC = 600
+MAX_STREAM_BYTES = 262144
+CONTROL_INTERVAL_SEC = 2
+
+
+class _TailBuffer:
+    """Bound retained output while it is produced, including unterminated lines."""
+
+    def __init__(self, limit: int = MAX_STREAM_BYTES) -> None:
+        self.limit = limit
+        self.data = bytearray()
+        self.truncated = False
+        self.lock = threading.Lock()
+
+    def append(self, text: str) -> None:
+        raw = text.encode("utf-8", errors="replace")
+        with self.lock:
+            self.truncated |= len(self.data) + len(raw) > self.limit
+            self.data.extend(raw[-self.limit:])
+            if len(self.data) > self.limit:
+                del self.data[:-self.limit]
+
+    def text(self) -> str:
+        with self.lock:
+            return bytes(self.data).decode("utf-8", errors="replace")
+
+
+def _script_env(task: dict[str, Any], timezone: str) -> dict[str, str]:
+    allowed = {"PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL", "TEMP", "TMP",
+               "SYSTEMROOT", "COMSPEC", "DISPLAY", "XAUTHORITY"}
+    forbidden = {"PYTHONPATH", "PYTHONHOME", "ENCRYPTION_KEY", "ENCRYPTION_KEY_PATH",
+                 "DATABASE_URL", "SECRET_KEY", "NODE_TOKEN", "MASTER_URL"}
+    allowed.update(str(key).upper() for key in task.get("env_passthrough") or [])
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() in allowed and key.upper() not in forbidden}
+    env.update(TZ=timezone, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
+               SCRIPT_SLUG=str(task["script_slug"]))
+    return env
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    if sys.platform == "win32":
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        # Kill descendants even when the group leader already exited.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 # MVP-2 · Bundle 同步
 # 本地脚本目录里的版本 marker 文件名(存远端 bundle_sha256)
@@ -197,6 +267,10 @@ class Agent:
         )
         self._heartbeat_thread: threading.Thread | None = None
         self._poll_retry_sec = POLL_RETRY_BASE_SEC
+        # Bind receipts to the exact control plane + credential. Never replay an
+        # old installation's run IDs into another database after reconfiguration.
+        identity = hashlib.sha256((config.master_url + "\0" + config.node_token).encode()).hexdigest()[:24]
+        self._outbox = config.data_dir / ".result-outbox" / identity
 
     # ----------------------------------------------------------
     # 主循环
@@ -226,12 +300,28 @@ class Agent:
         last_inventory_report_at = time.monotonic()
         try:
             while not _stop_event.is_set():
+                # Drain durable receipts before accepting more business work.
+                # Network errors never cause the completed script to run again.
+                if not self._flush_outbox():
+                    self._wait_with_backoff()
+                    continue
                 try:
                     task, pending_actions = self._poll()
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                    hint = ""
+                    msg = str(exc).lower()
+                    if "name resolution" in msg or "getaddrinfo" in msg:
+                        # DNS 故障是 VPS 系统层问题(resolv.conf 损坏 /
+                        # systemd-resolved 被 OOM 杀等),agent 无法自愈,
+                        # 直接在日志里给可操作修复命令
+                        hint = (
+                            " [DNS 解析失败 — 修复: printf 'nameserver 8.8.8.8"
+                            "\\nnameserver 1.1.1.1\\n' > /etc/resolv.conf"
+                            " 后无需重启 agent,自动恢复]"
+                        )
                     self.logger.warning(
                         f"poll 网络错误({type(exc).__name__}): {exc},"
-                        f"{self._poll_retry_sec}s 后重试"
+                        f"{self._poll_retry_sec}s 后重试{hint}"
                     )
                     self._wait_with_backoff()
                     continue
@@ -367,6 +457,9 @@ class Agent:
             )
             if r.status_code == 200:
                 node_info = r.json()
+                if int(node_info.get("execution_protocol_version", 0)) < 2:
+                    self.logger.error("主面板不支持幂等回执协议；请先升级后端并完成 0008 迁移，再启动 Agent 1.4.0")
+                    return False
                 self.logger.info(
                     f"✓ 主面板连通,节点 id={node_info.get('node_id')} "
                     f"slug={node_info.get('node_slug')}"
@@ -391,28 +484,49 @@ class Agent:
     # 心跳后台线程
     # ----------------------------------------------------------
     def _start_heartbeat(self) -> None:
+        def _send_once() -> bool:
+            try:
+                metrics = _collect_node_metrics()
+                r = self.client.post(
+                    "/api/v1/agent/heartbeat",
+                    json={
+                        "version": AGENT_VERSION,
+                        "metadata": _collect_node_metadata(),
+                        # v1.2.0+:资源指标。**要求主面板 >= 对应版本** ——
+                        # AgentHeartbeatRequest 是 extra="forbid",老后端收到
+                        # 未知字段会 422,心跳失败会让节点误判离线。
+                        # 升级顺序必须是:主面板 → agent。
+                        "metrics": metrics,
+                    },
+                    timeout=10,
+                )
+                if r.status_code != 200:
+                    self.logger.debug(f"heartbeat HTTP {r.status_code}")
+                    return False
+                return True
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug(f"heartbeat 失败: {exc}")
+                return False
+
+        def _interruptible_sleep(seconds: int) -> None:
+            # 分块等待支持 SIGTERM 中断
+            for _ in range(seconds):
+                if _stop_event.is_set():
+                    break
+                time.sleep(1)
+
         def _loop() -> None:
             while not _stop_event.is_set():
-                try:
-                    r = self.client.post(
-                        "/api/v1/agent/heartbeat",
-                        json={
-                            "version": AGENT_VERSION,
-                            "metadata": _collect_node_metadata(),
-                        },
-                        timeout=10,
-                    )
-                    if r.status_code != 200:
-                        self.logger.debug(
-                            f"heartbeat HTTP {r.status_code}"
+                ok = _send_once()
+                if not ok and not _stop_event.is_set():
+                    # 失败快速补发一次:单次网络抖动若等满 30s,
+                    # last_seen_at 空洞就 ≥60s,面板 UI 会闪"离线"
+                    _interruptible_sleep(HEARTBEAT_RETRY_DELAY_SEC)
+                    if not _stop_event.is_set() and not _send_once():
+                        self.logger.warning(
+                            "heartbeat 连续 2 次失败,等下一周期"
                         )
-                except Exception as exc:  # noqa: BLE001
-                    self.logger.debug(f"heartbeat 失败(忽略): {exc}")
-                # 分块等待支持 SIGTERM 中断
-                for _ in range(HEARTBEAT_INTERVAL_SEC):
-                    if _stop_event.is_set():
-                        break
-                    time.sleep(1)
+                _interruptible_sleep(HEARTBEAT_INTERVAL_SEC)
 
         t = threading.Thread(target=_loop, name="heartbeat", daemon=True)
         t.start()
@@ -868,15 +982,7 @@ class Agent:
             separators=(",", ":"),
         )
 
-        # 构造 env(白名单透传)
-        env = os.environ.copy()
-        env["TZ"] = self.config.timezone
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["SCRIPT_SLUG"] = script_slug
-        for key in task.get("env_passthrough") or []:
-            if key in os.environ:
-                env[key] = os.environ[key]
-        # 主面板 PYTHONPATH 不透传,避免脚本 import app.*
+        env = _script_env(task, self.config.timezone)
 
         # 启动子进程
         started_at = time.monotonic()
@@ -891,6 +997,8 @@ class Agent:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                   if sys.platform == "win32" else {"start_new_session": True}),
             )
         except (FileNotFoundError, PermissionError) as exc:
             msg = f"启动 sandbox_runner 失败: {type(exc).__name__}: {exc}"
@@ -919,8 +1027,9 @@ class Agent:
             self.logger.warning(f"stdin 写入失败(子进程可能立刻退): {exc}")
 
         # 开 2 个后台线程读 stdout / stderr,各自批量回传
-        stdout_lines: list[str] = []
-        stderr_lines: list[str] = []
+        stdout_lines = _TailBuffer()
+        stderr_lines = _TailBuffer()
+        protocol_result: list[dict[str, Any]] = []
         stdout_seq = [0]
         stderr_seq = [0]
         stop_readers = threading.Event()
@@ -928,18 +1037,26 @@ class Agent:
         def _drain(
             pipe,
             stream_name: str,
-            collector: list[str],
+            collector: _TailBuffer,
             seq_ref: list[int],
         ) -> None:
             buffer: list[str] = []
+            buffer_bytes = 0
             last_flush = time.monotonic()
-            for line in pipe:
+            # readline(size) also bounds a script that never prints a newline.
+            for line in iter(lambda: pipe.readline(65536), ""):
                 line_rstripped = line.rstrip("\r\n")
-                collector.append(line_rstripped)
+                collector.append(line)
+                if stream_name == "stdout":
+                    result = _parse_result_marker([line_rstripped])
+                    if result is not None:
+                        protocol_result[:] = [result]
                 buffer.append(line_rstripped)
+                buffer_bytes += len(line.encode("utf-8", errors="replace"))
                 now = time.monotonic()
                 if (
                     len(buffer) >= STDOUT_BATCH_MAX_LINES
+                    or buffer_bytes >= 65536
                     or (now - last_flush) * 1000 >= STDOUT_FLUSH_INTERVAL_MS
                 ):
                     self._post_stdout(
@@ -947,6 +1064,7 @@ class Agent:
                     )
                     seq_ref[0] += 1
                     buffer.clear()
+                    buffer_bytes = 0
                     last_flush = now
             # 收尾 flush
             if buffer:
@@ -971,36 +1089,45 @@ class Agent:
         t_out.start()
         t_err.start()
 
-        # 等子进程结束,带 timeout
-        try:
-            exit_code = proc.wait(timeout=timeout_sec)
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            self.logger.warning(
-                f"run {run_id} 超时 {timeout_sec}s,强杀子进程"
-            )
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-            exit_code = proc.returncode if proc.returncode is not None else -1
-            timed_out = True
+        timed_out = False
+        cancelled = False
+        next_control = 0.0
+        while proc.poll() is None:
+            now = time.monotonic()
+            if _stop_event.is_set():
+                cancelled = True
+            elif now >= next_control:
+                next_control = now + CONTROL_INTERVAL_SEC
+                cancelled = self._cancel_requested(run_id)
+            timed_out = now - started_at >= timeout_sec
+            if cancelled or timed_out:
+                _terminate_process_tree(proc)
+                break
+            time.sleep(0.1)
+        exit_code = proc.returncode if proc.returncode is not None else -1
 
         # 等 reader 线程收尾
-        t_out.join(timeout=10)
-        t_err.join(timeout=10)
+        t_out.join(timeout=3)
+        t_err.join(timeout=3)
+        if t_out.is_alive() or t_err.is_alive():
+            _terminate_process_tree(proc)
+            t_out.join(timeout=3)
+            t_err.join(timeout=3)
 
         duration_ms = int((time.monotonic() - started_at) * 1000)
 
         # 解析 stdout 找 __RUN_RESULT__
-        stdout_full = "\n".join(stdout_lines)
-        stderr_full = "\n".join(stderr_lines)
-        result_payload = _parse_result_marker(stdout_lines)
+        stdout_full = stdout_lines.text()
+        stderr_full = stderr_lines.text()
+        result_payload = protocol_result[-1] if protocol_result else None
 
         # 决定终态
-        if timed_out:
+        if cancelled:
+            status_str = "cancelled"
+            success = False
+            message = "执行进程已响应取消请求并终止"
+            data = {}
+        elif timed_out:
             status_str = "timeout"
             success = False
             message = f"超时 {timeout_sec}s,子进程被强杀"
@@ -1026,9 +1153,8 @@ class Agent:
             data = {"error_class": "NoResultMarker", "exit_code": 0}
 
         # truncate stdout/stderr(主面板限 256 KiB,我们这里也截一下避免大 payload)
-        MAX_STREAM_BYTES = 262144
-        stdout_truncated = False
-        stderr_truncated = False
+        stdout_truncated = stdout_lines.truncated
+        stderr_truncated = stderr_lines.truncated
         if len(stdout_full.encode("utf-8")) > MAX_STREAM_BYTES:
             stdout_full = stdout_full.encode("utf-8")[-MAX_STREAM_BYTES:].decode(
                 "utf-8", errors="replace"
@@ -1064,6 +1190,15 @@ class Agent:
     # ----------------------------------------------------------
     # API POST helpers
     # ----------------------------------------------------------
+    def _cancel_requested(self, run_id: int) -> bool:
+        try:
+            response = self.client.get(f"/api/v1/agent/runs/{run_id}/control", timeout=3)
+            # Old control planes do not expose this endpoint. They remain
+            # usable during backend-first rolling upgrades (404 => no signal).
+            return response.status_code == 200 and response.json().get("cancel_requested") is True
+        except (httpx.HTTPError, ValueError):
+            return False
+
     def _post_stdout(
         self, run_id: int, stream: str, lines: list[str], seq: int
     ) -> None:
@@ -1071,7 +1206,7 @@ class Agent:
             self.client.post(
                 f"/api/v1/agent/runs/{run_id}/stdout",
                 json={"stream": stream, "lines": list(lines), "seq": seq},
-                timeout=15,
+                timeout=3,
             )
         except Exception as exc:  # noqa: BLE001
             self.logger.debug(
@@ -1079,30 +1214,76 @@ class Agent:
             )
 
     def _post_result(self, run_id: int, payload: dict[str, Any]) -> None:
-        # 失败要重试几次,因为这是关键状态
-        for attempt in range(1, 6):
-            try:
-                r = self.client.post(
-                    f"/api/v1/agent/runs/{run_id}/result",
-                    json=payload,
-                    timeout=30,
-                )
-                if r.status_code == 204:
-                    return
-                self.logger.warning(
-                    f"post_result 第 {attempt} 次 HTTP {r.status_code}: "
-                    f"{r.text[:200]}"
-                )
-            except Exception as exc:  # noqa: BLE001
-                self.logger.warning(
-                    f"post_result 第 {attempt} 次失败: {exc}"
-                )
-            # 指数退避
-            time.sleep(min(5 * (2 ** (attempt - 1)), 60))
+        """Persist before sending; a lost HTTP acknowledgement is safe to replay."""
+        payload = dict(payload)
+        payload["message"] = str(payload.get("message", ""))[:512]
+        data = payload.get("data") or {}
+        try:
+            if not isinstance(data, dict) or len(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 16384:
+                data = {"_truncated": True}
+        except (ValueError, TypeError):
+            data = {"_unserializable": True}
+        payload["data"] = data
+        path = self._outbox / f"{int(run_id)}.json"
+        temporary = None
+        try:
+            self._outbox.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self._outbox, 0o700)
+            raw = json.dumps({"run_id": run_id, "payload": payload}, ensure_ascii=False).encode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=self._outbox, prefix=".pending-", delete=False) as f:
+                temporary = Path(f.name)
+                os.chmod(temporary, 0o600)
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, path)
+            if os.name != "nt":
+                fd = os.open(self._outbox, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        except OSError:
+            # Do not silently accept more tasks if a receipt cannot be saved.
+            _stop_event.set()
+            self.logger.exception("无法持久化结果 run=%s，停止领取新任务", run_id)
+            raise
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self._flush_outbox()
 
-        self.logger.error(
-            f"post_result run {run_id} 5 次全失败,run 在主面板将保持 running 状态"
-        )
+    def _flush_outbox(self) -> bool:
+        if not self._outbox.exists():
+            return True
+        for path in sorted(self._outbox.glob("*.json")):
+            try:
+                if path.stat().st_size > 2 * 1024 * 1024:
+                    raise ValueError("receipt exceeds limit")
+                record = json.loads(path.read_text(encoding="utf-8"))
+                run_id = int(record["run_id"])
+                if path.stem != str(run_id):
+                    raise ValueError("receipt identity mismatch")
+                response = self.client.post(f"/api/v1/agent/runs/{run_id}/result",
+                                            json=record["payload"], timeout=30)
+                if response.status_code == 204:
+                    path.unlink()
+                elif response.status_code in {404, 409, 422}:
+                    # Keep rejected evidence for operator recovery, never rerun
+                    # the script or post it against a different run ID.
+                    path.replace(path.with_suffix(".rejected"))
+                    self.logger.error("结果被拒绝 run=%s HTTP=%s；已保留 .rejected 文件",
+                                      run_id, response.status_code)
+                else:
+                    self.logger.warning("结果待重传 run=%s HTTP=%s", run_id, response.status_code)
+                    return False
+            except (ValueError, KeyError, TypeError):
+                path.replace(path.with_suffix(".rejected"))
+                self.logger.error("损坏的结果文件已隔离: %s", path.name)
+            except (httpx.HTTPError, OSError) as exc:
+                self.logger.warning("结果队列待重传: %s", type(exc).__name__)
+                return False
+        return True
 
 
 # ============================================================
@@ -1123,6 +1304,7 @@ def _collect_node_metadata() -> dict[str, Any]:
         "agent_version": AGENT_VERSION,
         "python_version": sys.version.split()[0],
         "platform": sys.platform,
+        "monitoring": _monitor_collection_info(),
     }
     try:
         import platform
@@ -1134,6 +1316,24 @@ def _collect_node_metadata() -> dict[str, Any]:
     return meta
 
 
+def _monitor_collection_info() -> dict[str, Any]:
+    """Versioned, optional metadata keeps older heartbeat APIs compatible."""
+    supported = sys.platform.startswith("linux")
+    container = os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+    return {
+        "schema_version": 1,
+        "metrics_supported": supported,
+        "sample_interval_sec": HEARTBEAT_INTERVAL_SEC,
+        "collection_scope": "unsupported" if not supported else "mixed" if container else "host",
+        "collection_scope_detail": (
+            "此平台不支持 /proc 资源采集" if not supported else
+            "容器混合口径：CPU/内存为宿主 /proc；进程/连接/流量为当前命名空间；磁盘仅根挂载点" if container else
+            "当前主机口径：磁盘仅根挂载点，网络为过滤回环及容器/隧道接口后的累计量"
+        ),
+        "collection_error": "partial_collection" if _metric_collection_failed else None,
+    }
+
+
 def _parse_result_marker(stdout_lines: list[str]) -> dict[str, Any] | None:
     """从 stdout 倒序找 ``__RUN_RESULT__{...}`` 行,返回解析后的 dict。"""
     for line in reversed(stdout_lines):
@@ -1143,6 +1343,209 @@ def _parse_result_marker(stdout_lines: list[str]) -> dict[str, Any] | None:
             except json.JSONDecodeError:
                 return None
     return None
+
+
+# ============================================================
+# 资源指标采集(v1.2.0+,支撑主面板 /monitor 页)
+# ============================================================
+# ⚠️ 这份逻辑与后端 ``app/services/host_metrics.py`` 是**刻意的近似重复**。
+# agent 必须能单文件分发、不 import backend 任何模块,所以无法共用。
+# 改采集口径时**务必两边同步改**,否则面板上本地节点与远程节点的
+# 数字含义会悄悄分叉,横向比较就失真了。
+#
+# 只依赖 stdlib(读 /proc + os 系统调用)—— 不引入 psutil:
+# 装它要编译扩展,最小化 VPS 常缺 gcc/python3-dev 直接装不上,
+# 而 agent 的硬约束是 httpx + PyYAML 之外零依赖。
+#
+# 非 Linux(读不到 /proc)时各字段为 None,**不抛异常** ——
+# 指标缺失绝不能影响心跳,否则会把节点搞成"离线"。
+
+# /proc/net/dev 里要跳过的接口:回环 + 容器/隧道虚拟网卡,
+# 否则容器流量会被重复计一遍
+_SKIP_IFACE_RE = re.compile(
+    r"^(lo|veth|docker|br-|virbr|tun|tap|kube|cni|flannel)"
+)
+
+# CPU 占用率靠两次 /proc/stat 差值,需要跨调用保留基线:
+# (total_jiffies, idle_jiffies)
+_cpu_baseline: tuple[int, int] | None = None
+_metric_collection_failed = False
+
+
+def _metric_cpu_percent() -> float | None:
+    """/proc/stat 差值法。**首次调用返回 None**(没有基线算不出占用率)。"""
+    global _cpu_baseline
+    try:
+        with open("/proc/stat", encoding="ascii") as fh:
+            first = fh.readline()
+    except OSError:
+        return None
+    if not first.startswith("cpu "):
+        return None
+    try:
+        vals = [int(v) for v in first.split()[1:]]
+    except ValueError:
+        return None
+    if len(vals) < 5:
+        return None
+
+    idle = vals[3] + vals[4]  # idle + iowait
+    # guest and guest_nice are already counted in user and nice.
+    total = sum(vals[:8])
+    prev = _cpu_baseline
+    _cpu_baseline = (total, idle)
+    if prev is None:
+        return None
+
+    d_total = total - prev[0]
+    d_idle = idle - prev[1]
+    if d_total <= 0:
+        return None
+    pct = (1.0 - d_idle / d_total) * 100.0
+    return round(max(0.0, min(100.0, pct)), 2)
+
+
+def _metric_meminfo() -> dict[str, int | None]:
+    """MemTotal / MemAvailable / Swap*,单位换成 byte。
+
+    已用内存按 ``MemTotal - MemAvailable`` 算而不是减 MemFree ——
+    Linux 会把空闲内存拿去做 page cache,MemFree 看着永远很低,
+    用它会一直误报"内存快满了"。
+    """
+    out: dict[str, int | None] = {
+        "mem_used": None,
+        "mem_total": None,
+        "swap_used": None,
+        "swap_total": None,
+    }
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            raw = fh.read()
+    except OSError:
+        return out
+
+    fields: dict[str, int] = {}
+    for line in raw.splitlines():
+        key, _, rest = line.partition(":")
+        piece = rest.strip().split(" ")[0]
+        try:
+            fields[key] = int(piece) * 1024  # /proc/meminfo 单位是 kB
+        except ValueError:
+            continue
+
+    mem_total = fields.get("MemTotal")
+    mem_avail = fields.get("MemAvailable")
+    swap_total = fields.get("SwapTotal")
+    swap_free = fields.get("SwapFree")
+    out["mem_total"] = mem_total
+    if mem_total is not None and mem_avail is not None:
+        out["mem_used"] = mem_total - mem_avail
+    out["swap_total"] = swap_total
+    if swap_total is not None and swap_free is not None:
+        out["swap_used"] = swap_total - swap_free
+    return out
+
+
+def _metric_disk() -> tuple[int | None, int | None]:
+    """根分区 ``(used, total)``,单位 byte。"""
+    try:
+        st = os.statvfs("/")
+    except (OSError, AttributeError):
+        return None, None
+    # f_frsize 才是真实块大小(f_bsize 是"首选 IO 块大小")
+    frsize = st.f_frsize or st.f_bsize
+    total = st.f_blocks * frsize
+    # 已用按 available 算:f_bfree 含 root 保留块,普通进程拿不到,
+    # 按 free 算会让已用量虚高
+    used = (st.f_blocks - st.f_bavail) * frsize
+    return used, total
+
+
+def _metric_net_counters() -> tuple[int | None, int | None]:
+    """网卡累计 ``(rx_bytes, tx_bytes)``。速率由主面板查询侧做差得出。"""
+    try:
+        with open("/proc/net/dev", encoding="ascii") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return None, None
+
+    rx = tx = 0
+    found = False
+    for line in lines[2:]:  # 前两行表头
+        name, _, rest = line.partition(":")
+        iface = name.strip()
+        if not iface or _SKIP_IFACE_RE.match(iface):
+            continue
+        cols = rest.split()
+        if len(cols) < 9:
+            continue
+        try:
+            received, transmitted = int(cols[0]), int(cols[8])
+        except ValueError:
+            continue
+        if received < 0 or transmitted < 0:
+            continue
+        rx += received
+        tx += transmitted
+        found = True
+    return (rx, tx) if found else (None, None)
+
+
+def _metric_tcp_count() -> int | None:
+    """/proc/net/tcp + tcp6 的连接条数(减表头)。"""
+    total = 0
+    found = False
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, encoding="ascii") as fh:
+                total += max(0, sum(1 for _ in fh) - 1)
+            found = True
+        except OSError:
+            continue
+    return total if found else None
+
+
+def _collect_node_metrics() -> dict[str, Any]:
+    """Collect independently: one failed collector cannot suppress other fields."""
+    global _metric_collection_failed
+    _metric_collection_failed = False
+    metrics: dict[str, Any] = {}
+
+    def read(collector: Any, fallback: Any = None) -> Any:
+        global _metric_collection_failed
+        try:
+            return collector()
+        except Exception:  # noqa: BLE001
+            _metric_collection_failed = True
+            return fallback
+
+    metrics["cpu_percent"] = read(_metric_cpu_percent)
+    metrics.update(read(_metric_meminfo, {}))
+    metrics["disk_used"], metrics["disk_total"] = read(_metric_disk, (None, None))
+    metrics["net_rx_bytes"], metrics["net_tx_bytes"] = read(_metric_net_counters, (None, None))
+
+    def loadavg() -> tuple[float, float, float]:
+        return tuple(round(value, 2) for value in os.getloadavg())
+
+    def uptime() -> float:
+        with open("/proc/uptime", encoding="ascii") as fh:
+            return round(float(fh.read().split()[0]), 1)
+
+    if sys.platform.startswith("linux"):
+        metrics["load1"], metrics["load5"], metrics["load15"] = read(loadavg, (None, None, None))
+        metrics["uptime_sec"] = read(uptime)
+        metrics["process_count"] = read(lambda: sum(name.isdigit() for name in os.listdir("/proc")))
+    metrics["tcp_count"] = read(_metric_tcp_count)
+    # httpx rejects NaN/Infinity before the request leaves the agent. Keep such
+    # optional telemetry from becoming an apparent missed heartbeat.
+    clean = {
+        key: value for key, value in metrics.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+        and 0 <= value <= 2**63 - 1 and math.isfinite(value)
+    }
+    if not clean and sys.platform.startswith("linux"):
+        _metric_collection_failed = True
+    return clean
 
 
 # ============================================================
