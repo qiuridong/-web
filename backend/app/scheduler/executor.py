@@ -27,15 +27,16 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Iterable
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -54,6 +55,8 @@ from app.runner.stdio_protocol import (
 )
 from app.scheduler.concurrency import get_limiter
 from app.scheduler.retry import compute_retry_delay, should_retry
+from app.scheduler.retry_guard import cancel_obsolete_retry, retry_obsolete_reason
+from app.services import settings_service
 
 if TYPE_CHECKING:
     from app.scheduler.engine import SchedulerService
@@ -81,6 +84,7 @@ _BACKEND_DIR: Path = Path(__file__).resolve().parents[2]
 #: 设计稿 § 2.4:``cancel_run`` 需要拿到 proc 才能 SIGTERM/SIGKILL
 #: 而 run_service.cancel_run 又需要通过 scheduler.cancel_run(run_id) 转发到这里
 _ACTIVE_PROCESSES: dict[int, asyncio.subprocess.Process] = {}
+_CANCELLED_PROCESSES: set[int] = set()
 
 
 def register_active_process(
@@ -123,6 +127,7 @@ async def terminate_active_process(run_id: int) -> bool:
         _ACTIVE_PROCESSES.pop(run_id, None)
         return False
     try:
+        _CANCELLED_PROCESSES.add(run_id)
         await _terminate_subprocess(proc)
     finally:
         # 终止后从 registry 移除(也防 executor 没机会自己清)
@@ -164,7 +169,7 @@ def _build_env(
     **audit Critical #1**:不再透传 ``PYTHONPATH``,不再让子进程能 ``import app.*``。
     子进程通过独立的 ``backend/sandbox_runner.py`` 启动(见 ``_run_subprocess`` 的
     ``cmd`` 组装),该文件**不在 ``app/`` 树下**且自行调 ``_isolate_sys_path`` 把
-    backend/ 从 sys.path 移除,从根上断了脚本读 Fernet 主密钥的路径。
+    backend/ 从 sys.path 移除，减少意外导入；这不隔离文件系统或 OS 权限。
 
     必给:PATH / HOME / LANG / PYTHONUNBUFFERED / PYTHONIOENCODING
         + RUN_ID / INSTANCE_ID / SCRIPT_SLUG / DATA_DIR
@@ -273,35 +278,45 @@ async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
     """对子进程发送终止信号,grace 后强杀。
 
     Linux:对进程组发 SIGTERM → 5s → SIGKILL
-    Windows:发 CTRL_BREAK_EVENT → 5s → ``proc.kill()``
+    Windows:taskkill /T /F 终止父进程及子进程树。
     """
-    if proc.returncode is not None:
+    if sys.platform == "win32":
+        if proc.returncode is not None:
+            return
+        # CTRL_BREAK/proc.kill only target the parent in common Windows setups.
+        # taskkill /T closes the process tree rather than leaving helpers alive.
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/PID", str(proc.pid), "/T", "/F",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=5)
+        except (OSError, asyncio.TimeoutError):
+            if proc.returncode is None:
+                proc.kill()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            logger.error("进程树终止超时 pid={}", proc.pid)
         return
+
+    # start_new_session makes pid the process-group id. Keep that id even if
+    # the leader already exited while descendants still hold stdout pipes.
+    pgid = proc.pid
     try:
-        if sys.platform == "win32":
-            try:
-                proc.send_signal(signal.CTRL_BREAK_EVENT)
-            except (ValueError, OSError):
-                proc.terminate()
-        else:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGTERM)
+        os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         return
 
     try:
         await asyncio.wait_for(proc.wait(), timeout=KILL_GRACE_SEC)
-        return
     except asyncio.TimeoutError:
         pass
 
     # grace 过了还活着 → 强杀
     try:
-        if sys.platform == "win32":
-            proc.kill()
-        else:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGKILL)
+        os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         return
     try:
@@ -338,6 +353,7 @@ async def _run_subprocess(
     env_passthrough: Iterable[str],
     broker_publish: Any | None = None,
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    honor_cancel_intent: bool = False,
 ) -> dict[str, Any]:
     """启动 sandbox 子进程并捕获 stdout/stderr/RunResult。
 
@@ -364,7 +380,7 @@ async def _run_subprocess(
     # ``-m app.runner.sandbox``,因为后者要求 ``app/`` 可被 import,会逼我们传
     # PYTHONPATH=backend/,等价于让脚本能 ``import app.core.crypto`` 拿密钥。
     # sandbox_runner.py 是独立模块,启动后自己调 ``_isolate_sys_path`` 清 backend/
-    # 路径,从根上断了脚本读密钥的路径。
+    # 路径。注意这不是 OS 沙箱，不能保护同用户可读取的密钥文件。
     _sandbox_path = _BACKEND_DIR / "sandbox_runner.py"
     cmd = [sys.executable, "-u", str(_sandbox_path)]
 
@@ -397,7 +413,13 @@ async def _run_subprocess(
         }
 
     # audit Critical #2:注册到活跃 process registry,供 cancel_run 找到
-    register_active_process(context.run_id, proc)
+    if context.run_id > 0:
+        register_active_process(context.run_id, proc)
+        if honor_cancel_intent:
+            with SessionLocal() as db:
+                queued_cancel = db.scalar(select(Run.cancel_requested_at).where(Run.id == context.run_id))
+            if queued_cancel is not None:
+                await terminate_active_process(context.run_id)
 
     # 写 stdin 然后关闭
     stdin_payload = pack_input(config=config, context=context)
@@ -415,13 +437,14 @@ async def _run_subprocess(
     stderr_buf = bytearray()
     stdout_truncated = False
     stderr_truncated = False
+    protocol_result: dict[str, Any] | None = None
 
     async def _pump(
         reader: asyncio.StreamReader | None,
         sink: bytearray,
         stream_name: str,
     ) -> None:
-        nonlocal stdout_truncated, stderr_truncated
+        nonlocal stdout_truncated, stderr_truncated, protocol_result
         if reader is None:
             return
         while True:
@@ -433,6 +456,13 @@ async def _run_subprocess(
                 line = await reader.read(65536)
             if not line:
                 return
+
+            # Retain the protocol result independently of capped log storage.
+            # Otherwise verbose scripts lose their final result and become errors.
+            if stream_name == "stdout":
+                parsed = parse_result_line(line.decode("utf-8", errors="replace"))
+                if parsed is not None:
+                    protocol_result = parsed
 
             # 累积(带截断)
             limit = max_log_bytes
@@ -486,6 +516,9 @@ async def _run_subprocess(
             except Exception:  # noqa: BLE001
                 pass
         await _terminate_subprocess(proc)
+    except asyncio.CancelledError:
+        await _terminate_subprocess(proc)
+        raise
     except Exception as exc:  # noqa: BLE001
         # 任何其他异常 — 也尝试清理子进程
         logger.error(
@@ -504,7 +537,12 @@ async def _run_subprocess(
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 t.cancel()
         # audit Critical #2:无论正常退出/超时/异常,都从活跃 process registry 移除
-        unregister_active_process(context.run_id)
+        if context.run_id > 0:
+            cancelled = context.run_id in _CANCELLED_PROCESSES
+            _CANCELLED_PROCESSES.discard(context.run_id)
+            unregister_active_process(context.run_id)
+        else:
+            cancelled = False
 
     exit_code = proc.returncode if proc.returncode is not None else -1
     finished_at = _utcnow()
@@ -517,20 +555,24 @@ async def _run_subprocess(
     # 此保护(看那处的注释)。
 
     # 解析 stdout 最后一行 __RUN_RESULT__
-    stdout_text, was_so_trunc = _truncate(bytes(stdout_buf), DEFAULT_MAX_LOG_BYTES)
-    stderr_text, was_se_trunc = _truncate(bytes(stderr_buf), DEFAULT_MAX_LOG_BYTES)
+    stdout_text, was_so_trunc = _truncate(bytes(stdout_buf), max_log_bytes)
+    stderr_text, was_se_trunc = _truncate(bytes(stderr_buf), max_log_bytes)
     stdout_truncated = stdout_truncated or was_so_trunc
     stderr_truncated = stderr_truncated or was_se_trunc
 
-    result_dict: dict[str, Any] | None = None
+    result_dict: dict[str, Any] | None = protocol_result
     # 从下往上找 result 标记行 — 防止后续 buffer 输出干扰
-    for line in reversed(stdout_text.splitlines()):
+    for line in reversed(stdout_text.splitlines()) if result_dict is None else []:
         parsed = parse_result_line(line)
         if parsed is not None:
             result_dict = parsed
             break
 
-    if timed_out:
+    if cancelled:
+        status = "cancelled"
+        message = "执行进程已响应取消请求并终止"
+        data = {}
+    elif timed_out:
         status = "timeout"
         exit_code = -15  # 符合 § 3.3.2 约定
         message = f"脚本超时(>{timeout_sec}s),已强制终止"
@@ -579,18 +621,21 @@ async def execute_run(
     parent_run_id: int | None = None,
     attempt: int = 1,
     pre_created_run_id: int | None = None,
+    allow_relay: bool = True,
 ) -> int:
     """完整执行流程(§ 4.4 14 步)。返回 ``run_id``。
 
     :param scheduler: SchedulerService 实例,用于失败重试时调度 retry job;
                        传 None 表示不重试(测试或 SIGTERM 关停场景)
     :param instance_id: 待执行实例
-    :param trigger_type: ``manual`` / ``scheduled`` / ``retry`` / ``api``
+    :param trigger_type: ``manual`` / ``scheduled`` / ``retry`` / ``api`` / ``relay``
     :param trigger_user_id: manual 触发时的用户 id
     :param parent_run_id: retry 时指向上次失败 run
     :param attempt: 第几次尝试,首次=1
     :param pre_created_run_id: 若上层已先创建 run 行(例如 API 立即触发要
                                 返回 run_id 给前端),传入此 id 复用
+    :param allow_relay: 是否允许"节点不可用时接力到备用实例"。接力产生的 run 传
+                        ``False``,杜绝接力链 / 递归(见 services/relay_service.py)
 
     MVP-1 远程 agent 分支
     --------------------
@@ -599,6 +644,12 @@ async def execute_run(
     2. **不阻塞,直接返回 run_id**
     3. agent 通过 ``GET /api/v1/agent/poll`` 拉走任务后,主面板把状态翻
        running,等 agent 通过 ``POST /api/v1/agent/runs/{id}/result`` 回传终态
+
+    接力分支(2026-08-08)
+    --------------------
+    远程派单前先判定节点可用性:节点掉线 / 被禁用且本实例配了备用实例时,把这一次
+    执行交给备用实例(它跑自己的 config,在自己的节点上),主 run 标 ``cancelled``
+    并注明接力去向。详见 :mod:`app.services.relay_service`。
     """
     limiter = get_limiter()
     broker = get_log_broker()
@@ -608,6 +659,11 @@ async def execute_run(
     # 先快速查 instance.node_id,若 != local 走远程派单路径
     # 注意:这里**独立** session,不与下面本地路径的 SessionLocal 共用,避免锁竞争
     with SessionLocal() as _quick_db:
+        if pre_created_run_id is not None:
+            intent = _quick_db.get(Run, pre_created_run_id)
+            if intent is not None and (intent.status != "pending" or intent.cancel_requested_at is not None):
+                broker.close(pre_created_run_id)
+                return pre_created_run_id
         _quick_instance = _quick_db.get(Instance, instance_id)
         if _quick_instance is None:
             logger.error("executor: instance {} 不存在", instance_id)
@@ -615,15 +671,52 @@ async def execute_run(
                 broker.close(pre_created_run_id)
             return -1
         _node_id = _quick_instance.node_id
+
+        if trigger_type == "retry":
+            reason = retry_obsolete_reason(_quick_db, instance_id, parent_run_id)
+            if reason:
+                if pre_created_run_id:
+                    queued = _quick_db.get(Run, pre_created_run_id)
+                    if queued is not None and queued.status == "pending":
+                        cancel_obsolete_retry(queued, reason)
+                        _quick_db.commit()
+                    broker.close(pre_created_run_id)
+                logger.info("跳过已过期 retry instance={} parent={} reason={}", instance_id, parent_run_id, reason)
+                return -1
+
+        # ===== 代班实例的双跑防护(2026-08-08 接力)=====
+        # 场景:主备 cron 都是 `0 9 * * *`,节点 08:59 掉线 —— 主实例派单时接力会
+        # 触发一次,备用实例自己的 cron 又在同一分钟触发一次。这里在**备用侧**兜住:
+        # 代班中的实例若在去重窗口内已有执行(含正在跑的),跳过本次 scheduled 触发。
+        # 只拦 scheduled;manual 是用户明确点的"立即运行",永不拦。
+        if trigger_type == "scheduled" and _quick_instance.relay_active:
+            from app.services import relay_service as _relay  # noqa: PLC0415
+
+            if _relay.has_recent_run(_quick_db, instance_id):
+                msg = "代班中且近期已执行,跳过本次定时触发(接力去重)"
+                logger.info("executor: instance.{} {}", instance_id, msg)
+                if pre_created_run_id is not None:
+                    _finalize_skipped_run(
+                        _quick_db,
+                        pre_created_run_id,
+                        "relay_dedup",
+                        message=msg,
+                    )
+                    _quick_db.commit()
+                    broker.close(pre_created_run_id)
+                    return pre_created_run_id
+                return -1
     # session 关闭后再调远程派单(内部自己开 session)
     if _node_id is not None and _node_id != 1:
         return await _dispatch_remote_run(
+            scheduler=scheduler,
             instance_id=instance_id,
             pre_created_run_id=pre_created_run_id,
             trigger_type=trigger_type,
             trigger_user_id=trigger_user_id,
             parent_run_id=parent_run_id,
             attempt=attempt,
+            allow_relay=allow_relay,
         )
 
     # ===== [1] 获取并发槽位(本地路径)=====
@@ -638,6 +731,19 @@ async def execute_run(
                 logger.error("executor: instance {} 不存在", instance_id)
                 broker.close(pre_created_run_id) if pre_created_run_id else None
                 return -1
+
+            # A retry may become obsolete while waiting for a local concurrency slot.
+            if trigger_type == "retry":
+                reason = retry_obsolete_reason(db, instance_id, parent_run_id)
+                if reason:
+                    if pre_created_run_id:
+                        queued = db.get(Run, pre_created_run_id)
+                        if queued is not None and queued.status == "pending":
+                            cancel_obsolete_retry(queued, reason)
+                            db.commit()
+                        broker.close(pre_created_run_id)
+                    logger.info("跳过等待期间已过期 retry instance={} reason={}", instance_id, reason)
+                    return -1
 
             script: Script | None = db.scalars(
                 select(Script).where(Script.id == instance.script_id)
@@ -663,7 +769,13 @@ async def execute_run(
                     )
                     db.commit()
                 return pre_created_run_id or -1
-            if not instance.enabled and trigger_type == "scheduled":
+            # 禁用短路 — **代班中的备用实例放行**(接力功能:平时禁用,节点掉线时
+            # 被临时唤醒按自己的 cron 跑;见 services/relay_service.py)
+            if (
+                not instance.enabled
+                and not instance.relay_active
+                and trigger_type == "scheduled"
+            ):
                 logger.info("executor: 跳过 — instance {} 已禁用", instance_id)
                 if pre_created_run_id is not None:
                     _finalize_skipped_run(
@@ -674,10 +786,13 @@ async def execute_run(
 
             # paused_until 检查(仅 scheduled 触发时尊重;manual 强制跑)
             now = _utcnow()
+            paused_until = instance.paused_until
+            if paused_until is not None and paused_until.tzinfo is None:
+                paused_until = paused_until.replace(tzinfo=timezone.utc)
             if (
                 trigger_type == "scheduled"
-                and instance.paused_until is not None
-                and instance.paused_until > now
+                and paused_until is not None
+                and paused_until > now
             ):
                 logger.info(
                     "executor: 跳过 — instance {} paused_until={}",
@@ -697,6 +812,9 @@ async def execute_run(
                         "pre_created_run_id={} 找不到,降级新建", pre_created_run_id
                     )
                     pre_created_run_id = None
+                elif run.status != "pending" or run.cancel_requested_at is not None:
+                    broker.close(run.id)
+                    return run.id
 
             if pre_created_run_id is None:
                 run = Run(
@@ -737,6 +855,7 @@ async def execute_run(
                 db.commit()
                 _sync_instance_after_run(db, instance, run)
                 db.commit()
+                await _dispatch_notification(run_id, "error")
                 broker.close(run_id)
                 return run_id
 
@@ -758,13 +877,14 @@ async def execute_run(
                 db.commit()
                 _sync_instance_after_run(db, instance, run)
                 db.commit()
+                await _dispatch_notification(run_id, "error")
                 broker.close(run_id)
                 return run_id
 
             # 资源信息提取(后面 session 关了用)
             script_slug = script.slug
             instance_name = instance.name
-            timeout_sec = instance.timeout_sec or script.default_timeout_sec
+            timeout_sec, max_log_bytes = _execution_limits(db, instance, script)
             max_retries = instance.max_retries
             retry_interval_sec = instance.retry_interval_sec
             script_dir = Path(script.manifest_path).parent.resolve()
@@ -781,8 +901,13 @@ async def execute_run(
                 logger.warning("data_dir 创建失败 {}: {}", data_dir, exc)
 
             # ===== [7] status=running + 广播 =====
-            run.status = "running"
-            run.host = _hostname()
+            claimed = db.execute(update(Run).where(
+                Run.id == run_id, Run.status == "pending", Run.cancel_requested_at.is_(None),
+            ).values(status="running", host=_hostname()))
+            if not claimed.rowcount:
+                db.rollback()
+                broker.close(run_id)
+                return run_id
             db.commit()
             broker.publish_status(run_id, {"status": "running", "run_id": run_id})
 
@@ -809,6 +934,8 @@ async def execute_run(
             broker_publish=lambda stream, line: broker.publish(
                 run_id, stream, line
             ),
+            max_log_bytes=max_log_bytes,
+            honor_cancel_intent=True,
         )
 
         # ===== 写回 runs + instance 冗余字段 =====
@@ -835,6 +962,7 @@ async def execute_run(
             run.stdout_truncated = bool(result["stdout_truncated"])
             run.stderr_truncated = bool(result["stderr_truncated"])
             run.started_at = result["started_at"]
+            run.result_received_at = result["finished_at"]
             if not already_cancelled or run.finished_at is None:
                 run.finished_at = result["finished_at"]
             if not already_cancelled or run.duration_ms is None:
@@ -885,12 +1013,13 @@ async def execute_run(
                 attempt=attempt,
             )
             try:
-                scheduler.schedule_retry(
+                scheduled = scheduler.schedule_retry(
                     instance_id=instance_id,
                     parent_run_id=run_id,
                     next_attempt=attempt + 1,
                     delay_sec=delay,
                 )
+                will_retry = scheduled is not False
                 logger.info(
                     "已调度重试 instance_id={} delay={}s next_attempt={}",
                     instance_id,
@@ -898,6 +1027,7 @@ async def execute_run(
                     attempt + 1,
                 )
             except Exception as exc:  # noqa: BLE001
+                will_retry = False
                 logger.error("调度重试失败 instance={}: {}", instance_id, exc)
 
         # ===== [12] 通知 — 只在 retry 链结束(或本来就不会 retry)时发 =====
@@ -993,7 +1123,7 @@ async def run_instance_test(instance_id: int) -> dict[str, Any]:
         fields = _load_fields(script)
         config = validate_config(config, fields)
 
-        timeout_sec = instance.timeout_sec or script.default_timeout_sec
+        timeout_sec, max_log_bytes = _execution_limits(db, instance, script)
         script_dir = Path(script.manifest_path).parent.resolve()
         data_dir = (
             settings.app_data_dir / "scripts" / script.slug / str(instance_id) / "_test"
@@ -1021,7 +1151,24 @@ async def run_instance_test(instance_id: int) -> dict[str, Any]:
         timeout_sec=timeout_sec,
         env_passthrough=env_passthrough,
         broker_publish=None,
+        max_log_bytes=max_log_bytes,
     )
+
+
+def _execution_limits(db: Session, instance: Instance, script: Script) -> tuple[int, int]:
+    """Explicit instance > explicit manifest > configurable global fallback."""
+    from app.plugins.manifest import parse_manifest
+    from app.core.exceptions import ManifestInvalidError
+
+    timeout = int(settings_service.get(db, "default_timeout_sec"))
+    try:
+        manifest = parse_manifest(Path(script.manifest_path))
+        if "default_timeout_sec" in manifest.model_fields_set:
+            timeout = manifest.default_timeout_sec
+    except (OSError, ValueError, ManifestInvalidError):
+        timeout = script.default_timeout_sec or timeout
+    return (instance.timeout_sec or timeout,
+            int(settings_service.get(db, "default_max_log_bytes")))
 
 
 # ============================================================
@@ -1057,23 +1204,32 @@ def _sync_instance_after_run(
     run: Run,
 ) -> None:
     """run 完成后同步 instance 冗余字段(§ 1.3 / 设计稿"总结要点 #2")。"""
-    instance.last_run_id = run.id
-    instance.last_run_status = run.status
-    instance.last_run_at = run.finished_at or run.started_at
+    newer = db.scalar(select(Run.id).where(
+        Run.instance_id == instance.id, Run.id > run.id,
+    ).limit(1))
+    if newer is None:
+        instance.last_run_id = run.id
+        instance.last_run_status = run.status
+        instance.last_run_at = run.finished_at or run.started_at
     instance.total_runs = (instance.total_runs or 0) + 1
     if run.status == "success":
         instance.total_successes = (instance.total_successes or 0) + 1
     db.flush()
 
 
-def _finalize_skipped_run(db: Session, run_id: int, reason: str) -> None:
-    """把"被跳过"的 pre-created run 标为 cancelled。"""
+def _finalize_skipped_run(
+    db: Session, run_id: int, reason: str, *, message: str | None = None
+) -> None:
+    """把"被跳过"的 pre-created run 标为 cancelled。
+
+    :param message: 自定义 result_message(接力场景要写清去向);默认 ``跳过:<reason>``
+    """
     run = db.get(Run, run_id)
     if run is None:
         return
     now = _utcnow()
     run.status = "cancelled"
-    run.result_message = f"跳过:{reason}"
+    run.result_message = (message or f"跳过:{reason}")[:512]
     run.finished_at = now
     run.duration_ms = 0
     run.host = _hostname()
@@ -1103,12 +1259,14 @@ def _extract_env_passthrough(script: Script) -> list[str]:
 # ============================================================
 async def _dispatch_remote_run(
     *,
+    scheduler: "SchedulerService | None" = None,
     instance_id: int,
     pre_created_run_id: int | None,
     trigger_type: str,
     trigger_user_id: int | None,
     parent_run_id: int | None,
     attempt: int,
+    allow_relay: bool = True,
 ) -> int:
     """远程节点派单 — 创建/复用 pending run,标记 host,立即返回 run_id。
 
@@ -1116,9 +1274,15 @@ async def _dispatch_remote_run(
     - agent ``GET /agent/poll`` 拉走任务 → 主面板翻 status=running
     - agent ``POST /agent/runs/{id}/result`` 回传终态 → 主面板写 run + sync_instance
 
+    节点不可用时(2026-08-08 接力):
+    - 配了备用实例 → 交给备用实例执行,主 run 标 cancelled 注明去向
+    - 没配 / 备用也不可用 → 保持原行为(节点禁用标 cancelled;掉线则留 pending
+      等 agent 回来自己拉)
+
     :returns: run_id;失败返 -1
     """
     from app.db.models.node import Node  # noqa: PLC0415
+    from app.services import relay_service  # noqa: PLC0415
 
     with SessionLocal() as db:
         instance = db.get(Instance, instance_id)
@@ -1136,17 +1300,47 @@ async def _dispatch_remote_run(
             )
             return -1
 
-        if not node.enabled:
+        # ===== 接力判定(2026-08-08)=====
+        node_available = relay_service.is_node_available(node)
+
+        if node_available:
+            # 节点可用 —— 若此前有备用实例在替它代班,立即回收(不等巡检那一分钟),
+            # 让"主节点恢复 → 备用回到禁用态"尽快生效
+            if allow_relay:
+                _reclaim_relays_for(db, instance, scheduler)
+        else:
+            if allow_relay:
+                relayed_run_id = await _try_relay(
+                    db=db,
+                    scheduler=scheduler,
+                    primary=instance,
+                    node_slug=node.slug,
+                    pre_created_run_id=pre_created_run_id,
+                    trigger_type=trigger_type,
+                    trigger_user_id=trigger_user_id,
+                )
+                if relayed_run_id is not None:
+                    return relayed_run_id
+
+            if not node.enabled:
+                logger.warning(
+                    "executor: 跳过 — instance.{} 所在节点 {} 已禁用",
+                    instance.id,
+                    node.slug,
+                )
+                # 标 cancelled
+                if pre_created_run_id is not None:
+                    _finalize_skipped_run(db, pre_created_run_id, "node_disabled")
+                    db.commit()
+                return pre_created_run_id or -1
+            # 节点只是掉线(未禁用)且没接力成 → 保持历史行为:留 pending,
+            # agent 恢复后自己 poll 拉走
             logger.warning(
-                "executor: 跳过 — instance.{} 所在节点 {} 已禁用",
+                "executor: instance.{} 所在节点 {} 心跳陈旧且无可用备用实例,"
+                "run 留 pending 等 agent 恢复",
                 instance.id,
                 node.slug,
             )
-            # 标 cancelled
-            if pre_created_run_id is not None:
-                _finalize_skipped_run(db, pre_created_run_id, "node_disabled")
-                db.commit()
-            return pre_created_run_id or -1
 
         script = db.get(Script, instance.script_id)
         if script is None:
@@ -1194,3 +1388,244 @@ async def _dispatch_remote_run(
         run_id,
     )
     return run_id
+
+
+# ============================================================
+# 接力 / 故障转移(2026-08-08)
+# ============================================================
+async def _try_relay(
+    *,
+    db: Session,
+    scheduler: "SchedulerService | None",
+    primary: Instance,
+    node_slug: str,
+    pre_created_run_id: int | None,
+    trigger_type: str,
+    trigger_user_id: int | None,
+) -> int | None:
+    """主实例所在节点不可用 → 尝试把这一次执行交给备用实例。
+
+    :returns:
+        - ``int`` 表示本次触发已被接力逻辑处置(值 = 备用实例的 relay run id,
+          或被跳过的主 run id),调用方应直接返回它
+        - ``None`` 表示没接上(未配备用 / 备用也不可用 / 被去重拦下),
+          调用方继续走原有的"节点禁用 → cancelled / 掉线 → 留 pending"逻辑
+    """
+    from app.services import relay_service  # noqa: PLC0415
+
+    standby = relay_service.resolve_relay_target(db, primary)
+    if standby is None:
+        return None
+
+    # 备用实例被用户暂停 → 尊重暂停,不接力
+    now = _utcnow()
+    paused_until = standby.paused_until
+    if paused_until is not None:
+        if paused_until.tzinfo is None:
+            paused_until = paused_until.replace(tzinfo=timezone.utc)
+        if paused_until > now:
+            logger.info(
+                "relay: 备用实例 {!r}(id={}) 暂停至 {},不接力",
+                standby.name,
+                standby.id,
+                paused_until,
+            )
+            return None
+
+    standby_id = standby.id
+    standby_name = standby.name
+    primary_id = primary.id
+    primary_name = primary.name
+
+    # A queued run can be cancelled while its primary is offline. Acquire the
+    # writer/claim guard before activating a relay or dispatching any standby.
+    if pre_created_run_id is not None:
+        claim = db.execute(update(Run).where(
+            Run.id == pre_created_run_id, Run.instance_id == primary_id,
+            Run.status == "pending", Run.cancel_requested_at.is_(None),
+        ).values(status=Run.status))
+        if not claim.rowcount:
+            db.rollback()
+            get_log_broker().close(pre_created_run_id)
+            return pre_created_run_id
+
+    # ===== 代班已在生效且备用能靠自己的 cron 独立跑 → 主实例这次直接跳过 =====
+    # 单一执行来源:备用实例的 cron job 已注册,由它负责执行;主实例再接力一次
+    # 就成了双跑。仅 scheduled 触发适用(manual 是用户明确要求跑这个实例)。
+    already_relaying = (
+        standby.relay_active_since is not None
+        and standby.relay_source_instance_id == primary_id
+    )
+    if (
+        already_relaying
+        and trigger_type == "scheduled"
+        and relay_service.standby_covers_schedule(db, standby)
+    ):
+        msg = f"已由备用实例「{standby_name}」代班执行,本次跳过"
+        logger.info("relay: instance.{} {}", primary_id, msg)
+        if pre_created_run_id is not None:
+            _finalize_skipped_run(
+                db, pre_created_run_id, "relay_active", message=msg
+            )
+            db.commit()
+            return pre_created_run_id
+        return -1
+
+    # ===== 去重:备用实例刚跑过 / 正在跑 → 不重复触发 =====
+    # manual 例外:用户明确点了「立即运行」,不能被静默吞掉
+    if trigger_type != "manual" and relay_service.has_recent_run(db, standby_id):
+        msg = f"备用实例「{standby_name}」近期已执行,本次跳过(接力去重)"
+        logger.info("relay: instance.{} {}", primary_id, msg)
+        # 即便本次不跑,代班态也要激活(节点持续掉线时后续由备用 cron 接管)
+        activated = relay_service.activate_relay(db, standby=standby, primary=primary)
+        if pre_created_run_id is not None:
+            _finalize_skipped_run(
+                db, pre_created_run_id, "relay_dedup", message=msg
+            )
+            db.commit()
+            if activated:
+                _register_with_scheduler(scheduler, standby_id)
+            get_log_broker().close(pre_created_run_id)
+            return pre_created_run_id
+        db.commit()
+        if activated:
+            _register_with_scheduler(scheduler, standby_id)
+        return -1
+
+    # ===== 真正接力 =====
+    newly_activated = relay_service.activate_relay(
+        db, standby=standby, primary=primary
+    )
+    # 主 run 标 cancelled,写清去向(UI 一眼看懂为什么这条没跑)
+    if pre_created_run_id is not None:
+        _finalize_skipped_run(
+            db,
+            pre_created_run_id,
+            "relayed",
+            message=(
+                f"节点「{node_slug}」不可用,已接力到备用实例「{standby_name}」"
+            ),
+        )
+    db.commit()
+    if pre_created_run_id is not None:
+        get_log_broker().close(pre_created_run_id)
+    if newly_activated:
+        _register_with_scheduler(scheduler, standby_id)
+
+    logger.info(
+        "relay: instance.{}({!r}) 节点 {} 不可用 → 接力到 instance.{}({!r})",
+        primary_id,
+        primary_name,
+        node_slug,
+        standby_id,
+        standby_name,
+    )
+
+    # 通知(仅首次激活时发,避免持续掉线期间每天刷屏)
+    if newly_activated:
+        await _dispatch_relay_notification(
+            primary_id=primary_id, standby_id=standby_id, node_slug=node_slug
+        )
+
+    # 交给备用实例执行 —— 走完整 execute_run(本地/远程都能处理),
+    # allow_relay=False 杜绝接力链
+    return await execute_run(
+        scheduler,
+        standby_id,
+        trigger_type=relay_service.RELAY_TRIGGER_TYPE,
+        trigger_user_id=trigger_user_id,
+        parent_run_id=pre_created_run_id,
+        allow_relay=False,
+    )
+
+
+def _reclaim_relays_for(
+    db: Session,
+    primary: Instance,
+    scheduler: "SchedulerService | None",
+) -> None:
+    """主实例节点恢复可用 → 立即回收替它代班的备用实例。
+
+    巡检任务(``tasks/relay.py``)也会做同样的事,这里是"节点一恢复就生效"的
+    快路径,免得多等一轮巡检导致主备在同一分钟内都跑。
+    """
+    from app.services import relay_service  # noqa: PLC0415
+
+    target_id = primary.relay_target_instance_id
+    if target_id is None:
+        return
+    standby = db.get(Instance, target_id)
+    if standby is None or standby.relay_active_since is None:
+        return
+    if standby.relay_source_instance_id != primary.id:
+        return
+    if relay_service.deactivate_relay(db, standby):
+        db.commit()
+        _register_with_scheduler(scheduler, standby.id)
+
+
+def _register_with_scheduler(
+    scheduler: "SchedulerService | None", instance_id: int
+) -> None:
+    """代班状态变化后同步 scheduler(注册 / 摘除备用实例的 cron job)。
+
+    重新查一次 instance 保证拿到已 commit 的最新 relay 状态。
+    """
+    if scheduler is None:
+        return
+    try:
+        with SessionLocal() as db:
+            inst = db.get(Instance, instance_id)
+            if inst is not None:
+                scheduler.register(inst)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "relay: scheduler.register 失败 instance={} err={}", instance_id, exc
+        )
+
+
+async def _dispatch_relay_notification(
+    *, primary_id: int, standby_id: int, node_slug: str
+) -> None:
+    """接力激活通知 — 安全调 dispatcher,任何异常都吃掉。
+
+    接力是静默发生的,必须让用户知道"主节点掉了、现在是备用在跑"。
+    """
+    try:
+        from app.core.crypto import get_cipher  # noqa: PLC0415
+        from app.notifications.apprise_client import get_pool  # noqa: PLC0415
+        from app.notifications.dispatcher import (  # noqa: PLC0415
+            dispatch_relay_event,
+        )
+    except ImportError as exc:
+        logger.debug("通知模块未就绪,跳过 relay dispatch: {}", exc)
+        return
+
+    try:
+        with SessionLocal() as db:
+            primary = db.get(Instance, primary_id)
+            standby = db.get(Instance, standby_id)
+            if primary is None or standby is None:
+                return
+            sent = await dispatch_relay_event(
+                db,
+                primary=primary,
+                standby=standby,
+                node_slug=node_slug,
+                cipher=get_cipher(),
+                pool=get_pool(),
+            )
+            db.commit()
+            logger.debug(
+                "dispatch_relay_event primary={} standby={} sent={}",
+                primary_id,
+                standby_id,
+                sent,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "dispatch_relay_event 失败(已忽略) primary={} standby={} err={}",
+            primary_id,
+            standby_id,
+            exc,
+        )

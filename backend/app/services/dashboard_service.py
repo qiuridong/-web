@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -27,6 +28,8 @@ from app.db.models.instance import Instance
 from app.db.models.notification import NotificationRule
 from app.db.models.run import Run
 from app.db.models.script import Script
+from app.schemas.common import as_utc
+from app.services import settings_service
 
 
 def _utcnow() -> datetime:
@@ -162,19 +165,16 @@ def _compute_sparklines_7d(
     - 成功率分母只看终态(success/failure/error/timeout/cancelled),不含 pending/running
     """
     # 用 Python 端的"今天 UTC 日期"作为末位锚点(简洁稳健)
-    today = now.date()
+    user_tz = ZoneInfo(settings_service.get(db, "timezone"))
+    today = now.astimezone(user_tz).date()
     start_day = today - timedelta(days=6)  # 7 天窗口 [today-6, today]
-    start_dt = datetime(start_day.year, start_day.month, start_day.day, tzinfo=timezone.utc)
-
-    bucket_expr = func.strftime("%Y-%m-%d", Run.started_at)
+    start_dt = datetime(start_day.year, start_day.month, start_day.day, tzinfo=user_tz).astimezone(timezone.utc)
     rows = db.execute(
         select(
-            bucket_expr.label("day"),
+            Run.started_at,
             Run.status,
-            func.count(Run.id),
         )
         .where(Run.started_at >= start_dt)
-        .group_by(bucket_expr, Run.status)
     ).all()
 
     # 初始化 7 个空桶 — key 为 'YYYY-MM-DD' 字符串
@@ -189,13 +189,13 @@ def _compute_sparklines_7d(
         for d in days
     }
 
-    for raw_day, status, count in rows:
-        key = str(raw_day) if raw_day else ""
+    for started_at, status in rows:
+        key = as_utc(started_at).astimezone(user_tz).date().isoformat()
         if key not in per_day:
             # SQLite 可能给的是 UTC 日期与上方对齐;不在窗口就跳过
             continue
         if status in per_day[key]:
-            per_day[key][status] = int(count)
+            per_day[key][status] += 1
 
     sparkline_success: list[float] = []
     sparkline_runs: list[int] = []
@@ -363,6 +363,28 @@ def get_timeline(
     now = _utcnow()
     start_at = now - timedelta(days=days)
 
+    if bucket == "day":
+        # Calendar days follow the configured IANA timezone, including DST.
+        user_tz = ZoneInfo(settings_service.get(db, "timezone"))
+        today = now.astimezone(user_tz).date()
+        start_day = today - timedelta(days=days - 1)
+        start_at = datetime.combine(start_day, datetime.min.time(), user_tz).astimezone(timezone.utc)
+        cells = {
+            start_day + timedelta(days=i): {"success": 0, "failure": 0, "error": 0, "timeout": 0}
+            for i in range(days)
+        }
+        for started_at, status in db.execute(select(Run.started_at, Run.status).where(
+            Run.started_at >= start_at, Run.started_at <= now,
+            Run.status.in_(("success", "failure", "error", "timeout")),
+        )):
+            day = as_utc(started_at).astimezone(user_tz).date()
+            if day in cells:
+                cells[day][status] += 1
+        return [
+            {"ts": datetime.combine(day, datetime.min.time(), user_tz).astimezone(timezone.utc), **cell}
+            for day, cell in cells.items()
+        ]
+
     if bucket == "hour":
         fmt = "%Y-%m-%d %H:00:00"
         delta = timedelta(hours=1)
@@ -417,9 +439,8 @@ def get_timeline(
             continue
         cell = buckets.get(ts)
         if cell is None:
-            # 桶外(说明初始化范围不够大,补一个)
-            buckets[ts] = {"success": 0, "failure": 0, "error": 0, "timeout": 0}
-            cell = buckets[ts]
+            # Discard the partial preceding bucket; keep days*24 stable buckets.
+            continue
         if status in cell:
             cell[status] = int(count)
 

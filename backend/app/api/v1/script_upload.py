@@ -16,14 +16,13 @@ from __future__ import annotations
 
 import json
 import shutil
-import tempfile
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import httpx
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, File, Query, Request, UploadFile, status
-from fastapi.responses import PlainTextResponse
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -148,7 +147,7 @@ async def upload_script(
             zip_path.write_bytes(raw)
 
             # 安全校验 + 解压(extract_zip_to_tmp 内部会再校验一次)
-            script_upload_service.extract_zip_to_tmp(zip_path, tmp_extract)
+            await run_in_threadpool(script_upload_service.extract_zip_to_tmp, zip_path, tmp_extract)
 
         elif files is not None and len(files) > 0:
             # multipart 多文件
@@ -202,7 +201,7 @@ async def upload_script(
         # ===== 2~5. 校验目录 → dry-run → 原子落盘 → 入库 → 构造响应 =====
         # 这段流程与 ``upload-from-url`` 端点完全一致,抽成 _finalize_ingest 复用
         # (service 层零改;两个端点只是"把 zip 字节弄进 tmp_extract"的来源不同)。
-        return _finalize_ingest(
+        return await run_in_threadpool(_finalize_ingest,
             db,
             scripts_root,
             tmp_extract,
@@ -304,11 +303,11 @@ async def upload_script_from_url(
         zip_path.write_bytes(raw)
 
         # 安全校验 + 解压(extract_zip_to_tmp 内部再校验一次 zip slip / 大小)
-        script_upload_service.extract_zip_to_tmp(zip_path, tmp_extract)
+        await run_in_threadpool(script_upload_service.extract_zip_to_tmp, zip_path, tmp_extract)
 
         # ===== 2~5. 复用与 /upload 完全相同的入库流程 =====
         # slug 不从 query 传(契约里 from-url 无 slug 参数)→ 始终用 manifest.slug
-        return _finalize_ingest(
+        return await run_in_threadpool(_finalize_ingest,
             db,
             scripts_root,
             tmp_extract,
@@ -375,6 +374,10 @@ def read_script_file(
 @router.put(
     "/{slug}/files/{path:path}",
     response_model=FileWriteResponse,
+    openapi_extra={"requestBody": {
+        "required": True,
+        "content": {"text/plain": {"schema": {"type": "string"}}},
+    }},
     summary="写单文件 + 自动 dry-run + 备份旧版到 .backups/",
 )
 async def write_script_file(
@@ -420,7 +423,7 @@ async def write_script_file(
         ) from exc
 
     settings = get_settings()
-    backup_rel, dry_run_result = script_upload_service.write_file_text(
+    backup_rel, dry_run_result = await run_in_threadpool(script_upload_service.write_file_text,
         settings.scripts_dir.resolve(),
         slug,
         path,
@@ -463,6 +466,7 @@ async def write_script_file(
 # ============================================================
 # 内部工具
 # ============================================================
+@script_upload_service.serialized_mutation
 def _finalize_ingest(
     db: Session,
     scripts_root: Path,

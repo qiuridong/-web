@@ -68,6 +68,7 @@ def list_scripts(
         page_size=page_size,
     )
 
+    run_stats = script_service.script_run_stats(db, [s.slug for s, _ in items])
     list_items: list[ScriptListItem] = [
         ScriptListItem(
             id=s.id,
@@ -86,6 +87,8 @@ def list_scripts(
             total_runs=stats["total_runs"],
             total_successes=stats["total_successes"],
             last_scanned_at=s.last_scanned_at,
+            icon_svg=s.icon_svg,
+            **run_stats.get(s.slug, {}),
         )
         for s, stats in items
     ]
@@ -139,7 +142,7 @@ def get_script(
     _user: CurrentUser,
 ) -> ScriptDetail:
     """🔒 返回详情 + ``fields_schema`` / ``requirements_present`` /
-    ``readme_md`` / ``icon_url``。
+    ``readme_md`` / ``icon_svg`` / 近 14 天执行统计。
     """
     detail = script_service.get_script_detail(db, slug)
     return ScriptDetail.model_validate(detail)

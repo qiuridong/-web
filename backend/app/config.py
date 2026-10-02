@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 from pathlib import Path
 
 from pydantic import Field
@@ -133,4 +134,5 @@ class Settings(BaseSettings):
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """单例 settings,启动时计算一次。"""
-    return Settings()  # type: ignore[call-arg]
+    # Tests/schema export must never read the developer's .env credentials.
+    return Settings(_env_file=None if os.environ.get("ENVIRONMENT") == "test" else ".env")  # type: ignore[call-arg]

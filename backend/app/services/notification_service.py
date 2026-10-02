@@ -374,6 +374,9 @@ def update_rule(
     new_instance_id = (
         patch.instance_id if patch.instance_id is not None else rule.instance_id
     )
+    new_event = patch.event if patch.event is not None else rule.event
+    if new_event.startswith("node_") and new_scope != "global":
+        raise ValidationError("节点监控通知仅支持全局规则")
     # 注意:patch.script_id / instance_id 都允许显式置 None?
     # Pydantic 模型里没法区分"未传"和"显式 null"——这里采用语义:patch 字段
     # 若为 None 则保留原值。要置空请配合 scope=global 调用(必然走校验)。
@@ -431,8 +434,16 @@ def preview_rule(db: Session, rule_id: int) -> tuple[str, str]:
     if event == "any":
         event = "failure"
     ctx = _templates_mod.build_sample_context(event=event)
+    # 非 run 事件用各自的渲染入口,这样"模板留空"时预览到的是该事件真正会用的
+    # 默认模板(而不是 run 的默认模板)
+    if event.startswith("node_"):
+        renderer = _templates_mod.render_node_notification
+    elif event == "relay_activated":
+        renderer = _templates_mod.render_relay_notification
+    else:
+        renderer = _templates_mod.render_notification
     try:
-        title, body = _templates_mod.render_notification(rule.template, ctx)
+        title, body = renderer(rule.template, ctx)
     except Exception as exc:  # noqa: BLE001
         raise ValidationError(
             f"模板渲染失败: {exc}",

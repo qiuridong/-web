@@ -122,8 +122,12 @@ class RunLogChannel:
             try:
                 sub.queue.put_nowait(evt)
             except asyncio.QueueFull:
-                # 慢消费者:静默丢消息(不阻塞主流程)
-                # 真实场景应在订阅者侧检测 lag,这里 v1 简化
+                # Removing a subscriber without waking it strands the SSE
+                # generator forever. Discard queued fragments and end with a
+                # reconnect reason; the client can replay durable history.
+                while not sub.queue.empty():
+                    sub.queue.get_nowait()
+                sub.queue.put_nowait({"event": _END_EVENT, "data": "slow_consumer"})
                 dropped.append(sub)
                 sub.closed = True
         for sub in dropped:

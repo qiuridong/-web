@@ -61,6 +61,8 @@ class Script(Base):
     )
     manifest_path: Mapped[str] = mapped_column(String(512), nullable=False)
     manifest_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: manifest.icon 指向的 SVG 原文(扫描时校验后缓存;缺失或不合规为 NULL)
+    icon_svg: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_scanned_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

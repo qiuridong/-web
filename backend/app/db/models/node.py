@@ -51,10 +51,12 @@ class Node(Base):
     is_local: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
-    # bcrypt(token) - 仅 is_local=False 时有值
+    # sha256(random token); legacy bcrypt digests upgrade during authenticated heartbeat.
     auth_token_hash: Mapped[str | None] = mapped_column(
-        String(128), nullable=True
+        String(128), nullable=True, index=True
     )
+    # Keep a bcrypt verifier for a safe migration downgrade (never plaintext).
+    auth_token_legacy_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

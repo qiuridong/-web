@@ -27,18 +27,17 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import mimetypes
 import os
 import shutil
-import subprocess
-import sys
+import asyncio
 import tempfile
-import time
+import threading
 import uuid
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, ParamSpec, TypeVar
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 from loguru import logger
@@ -50,11 +49,29 @@ from app.core.exceptions import (
     ScriptNotFound,
     ValidationError,
 )
-from app.plugins.manifest import SLUG_RE, parse_manifest_text
+from app.plugins.manifest import parse_manifest, parse_manifest_text
 from app.schemas.script_upload import DryRunResult, FileListItem
 
 if TYPE_CHECKING:
     pass
+
+
+_MUTATION_LOCK = threading.RLock()
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def serialized_mutation(function: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Thread offloading must not introduce competing writes to script sources.
+
+    Preserve the previous single-writer behavior without blocking the event loop.
+    The reentrant lock permits ingest to call the atomic commit helper.
+    """
+    @wraps(function)
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with _MUTATION_LOCK:
+            return function(*args, **kwargs)
+    return wrapped
 
 
 # ============================================================
@@ -380,49 +397,27 @@ def dry_run_script(
         "trigger_type": "manual",
         "attempt": 1,
     }
-    payload = json.dumps(
-        {"config": config or {}, "context": fake_context},
-        ensure_ascii=False,
-    )
+    # This synchronous service is run in a worker thread by HTTP routes. Reuse
+    # production execution: allowlisted environment, bounded logs, process-group
+    # termination. It still executes code; it is not a side-effect-free sandbox.
+    from app.runner.stdio_protocol import RunContextPayload
+    from app.scheduler.executor import _run_subprocess
 
-    # 用 sys.executable 当前 python(就是 venv 的 python,因为 backend 跑在 venv 里)
-    cmd = [sys.executable, "-u", str(sandbox_runner)]
-
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    # 不透传 backend 的 PYTHONPATH:sandbox_runner._isolate_sys_path 会再处理一次
-
-    started = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(  # noqa: S603 — 已用 list 形式,无 shell
-            cmd,
-            input=payload.encode("utf-8") + b"\n",
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
-            env=env,
-            cwd=str(script_dir),
-        )
-        exit_code = proc.returncode
-        stdout = proc.stdout.decode("utf-8", errors="replace")
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        exit_code = -1
-        stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
-        stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
-        logger.warning(
-            "dry-run 超时被杀 script_dir={} timeout={}", script_dir, timeout_sec
-        )
-    duration_ms = int((time.monotonic() - started) * 1000)
+    passthrough = list(parse_manifest(script_dir / "manifest.yaml").runtime.env_passthrough or [])
+    result = asyncio.run(_run_subprocess(
+        script_dir=script_dir, config=config or {},
+        context=RunContextPayload(**fake_context), timeout_sec=timeout_sec,
+        env_passthrough=passthrough, max_log_bytes=DRY_RUN_EXCERPT_LIMIT,
+    ))
+    exit_code = result["exit_code"] if result["exit_code"] is not None else -1
+    timed_out = result["status"] == "timeout"
 
     return DryRunResult(
-        passed=(exit_code == 0 and not timed_out),
+        passed=(exit_code == 0 and result["status"] in {"success", "failure"}),
         exit_code=exit_code,
-        duration_ms=duration_ms,
-        stdout_excerpt=stdout[-DRY_RUN_EXCERPT_LIMIT:],
-        stderr_excerpt=stderr[-DRY_RUN_EXCERPT_LIMIT:],
+        duration_ms=result["duration_ms"],
+        stdout_excerpt=result["stdout"][-DRY_RUN_EXCERPT_LIMIT:],
+        stderr_excerpt=result["stderr"][-DRY_RUN_EXCERPT_LIMIT:],
         timed_out=timed_out,
     )
 
@@ -430,6 +425,7 @@ def dry_run_script(
 # ============================================================
 # 原子落盘:tmp_dir → scripts/<slug>/
 # ============================================================
+@serialized_mutation
 def commit_to_scripts(
     tmp_dir: Path,
     scripts_root: Path,
@@ -673,6 +669,7 @@ def read_file_text(scripts_root: Path, slug: str, rel_path: str) -> tuple[str, i
 # ============================================================
 # 单文件写(原子 + 备份)
 # ============================================================
+@serialized_mutation
 def write_file_text(
     scripts_root: Path,
     slug: str,
@@ -806,6 +803,7 @@ def write_file_text(
 # ============================================================
 # 删脚本(磁盘整目录)
 # ============================================================
+@serialized_mutation
 def delete_script_files(scripts_root: Path, slug: str) -> int:
     """rm -rf ``scripts/<slug>/`` 整目录。
 

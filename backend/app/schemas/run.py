@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from app.schemas.common import UTCDateTime
 
 
 # ============================================================
@@ -31,15 +32,18 @@ class RunListItem(BaseModel):
 
     id: int
     instance_id: int
+    instance_name: str | None = None
     script_slug: str
+    script_name: str | None = None
     trigger_type: str
     trigger_user_id: int | None = None
     parent_run_id: int | None = None
     status: str
+    cancel_requested_at: UTCDateTime | None = None
     exit_code: int | None = None
     result_message: str | None = None
-    started_at: datetime
-    finished_at: datetime | None = None
+    started_at: UTCDateTime
+    finished_at: UTCDateTime | None = None
     duration_ms: int | None = None
     host: str | None = None
 
@@ -63,11 +67,14 @@ class RunDetail(BaseModel):
 
     id: int
     instance_id: int
+    instance_name: str | None = None
     script_slug: str
+    script_name: str | None = None
     trigger_type: str
     trigger_user_id: int | None = None
     parent_run_id: int | None = None
     status: str
+    cancel_requested_at: UTCDateTime | None = None
     exit_code: int | None = None
     result_message: str | None = None
     result_data: dict[str, Any] | None = Field(
@@ -78,11 +85,11 @@ class RunDetail(BaseModel):
     stderr: str | None = None
     stdout_truncated: bool = False
     stderr_truncated: bool = False
-    started_at: datetime
-    finished_at: datetime | None = None
+    started_at: UTCDateTime
+    finished_at: UTCDateTime | None = None
     duration_ms: int | None = None
     host: str | None = None
-    created_at: datetime
+    created_at: UTCDateTime
 
 
 # ============================================================

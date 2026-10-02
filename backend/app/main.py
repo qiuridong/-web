@@ -20,7 +20,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from sqlalchemy import select
 from loguru import logger
 
 from app.api.router import api_router
@@ -29,10 +30,12 @@ from app.core.crypto import get_cipher
 from app.core.logging import configure_logging
 from app.db.session import SessionLocal, dispose_engine
 from app.middleware.csrf import CSRFMiddleware
+from app.middleware.body_limit import BodyLimitMiddleware
 from app.middleware.error_handler import register_exception_handlers
 from app.middleware.request_log import RequestLogMiddleware
 from app.runner.log_broker import get_log_broker
 from app.scheduler.engine import SchedulerService
+from app.schemas.common import ErrorEnvelope
 
 _APP_VERSION = "0.1.0"
 
@@ -78,7 +81,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if inserted:
                 logger.info("启动期 ensure_defaults 插入 {} 项预置设置", inserted)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("启动期 ensure_defaults 失败(跳过) err={}", exc)
+        logger.error("启动期 ensure_defaults 失败 err={}", exc)
+        raise
 
     # MVP-1 远程 agent:确保本地节点(id=1)存在(idempotent)
     try:
@@ -89,14 +93,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             _node_db.commit()
             logger.info("本地节点已就绪 id={} slug={}", local.id, local.slug)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("启动期 ensure_local_node 失败(跳过) err={}", exc)
+        logger.error("启动期 ensure_local_node 失败 err={}", exc)
+        raise
 
     # 启动期同步扫描一次 scripts/(若启用)
     try:
         from app.services import script_service  # noqa: PLC0415
 
         with SessionLocal() as db:
-            result = script_service.scan_all(db, settings.scripts_dir.resolve())
+            scan_enabled = bool(settings_service.get(db, "script_scan_on_startup"))
+            result = (
+                script_service.scan_all(db, settings.scripts_dir.resolve())
+                if scan_enabled else {"added": [], "updated": [], "removed": [], "errors": []}
+            )
             db.commit()
             if (
                 result["added"]
@@ -120,6 +129,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await scheduler.start()
     except Exception as exc:  # noqa: BLE001
         logger.exception("SchedulerService 启动失败: {}", exc)
+        await scheduler.shutdown(wait=False)
+        raise
     _app_scheduler = scheduler
     app.state.scheduler = scheduler
 
@@ -138,6 +149,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception as exc:  # noqa: BLE001
         logger.warning("log_broker shutdown 异常: {}", exc)
     dispose_engine()
+    _app_scheduler = None
+    app.state.scheduler = None
     logger.info("签到管家后端已关闭")
 
 
@@ -163,11 +176,18 @@ def create_app() -> FastAPI:
     # 期望执行顺序:request_log(最外) → csrf → 路由
     # 异常处理器单独注册,不走 middleware
     app.add_middleware(CSRFMiddleware)
+    app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(RequestLogMiddleware)
     register_exception_handlers(app)
 
     # ===== 路由 =====
-    app.include_router(api_router)
+    # The exception handlers use one envelope for authentication, validation and
+    # infrastructure errors. Declare it on the real routes, not only exporters,
+    # so generated clients can narrow success/error without `never` casts.
+    app.include_router(api_router, responses={
+        code: {"model": ErrorEnvelope, "description": "标准错误响应"}
+        for code in (400, 401, 403, 404, 409, 413, 415, 422, 429, 500, 502, 503, "default")
+    })
 
     # ===== 健康检查 =====
     @app.get("/health", tags=["meta"])
@@ -177,6 +197,32 @@ def create_app() -> FastAPI:
             "status": "ok",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "version": _APP_VERSION,
+        }
+
+    @app.get("/ready", tags=["meta"])
+    def ready(request: Request, response: Response) -> dict[str, object]:
+        """Readiness includes storage/schema access and an active scheduler.
+
+        /health stays backward-compatible liveness; deployments should use
+        /ready for readiness. No paths, credentials or raw DB errors are returned.
+        """
+        from app.db.models.run import Run
+
+        scheduler = getattr(request.app.state, "scheduler", None)
+        scheduler_ready = bool(scheduler is not None and scheduler.started)
+        database_ready = False
+        try:
+            with SessionLocal() as db:
+                db.execute(select(Run.id, Run.retry_at, Run.cancel_requested_at, Run.result_received_at).limit(1))
+                database_ready = True
+        except Exception:
+            pass
+        is_ready = scheduler_ready and database_ready
+        if not is_ready:
+            response.status_code = 503
+        return {
+            "status": "ready" if is_ready else "not_ready",
+            "checks": {"database": database_ready, "scheduler": scheduler_ready},
         }
 
     return app

@@ -26,7 +26,7 @@ class ConcurrencyLimiter:
         if max_concurrent < 1:
             raise ValueError("max_concurrent 必须 >= 1")
         self._max = max_concurrent
-        self._sem = asyncio.Semaphore(max_concurrent)
+        self._condition = asyncio.Condition()
         self._active: int = 0
 
     @property
@@ -41,6 +41,14 @@ class ConcurrencyLimiter:
     def available(self) -> int:
         return max(0, self._max - self._active)
 
+    async def resize(self, max_concurrent: int) -> None:
+        """Change future admission without replacing the limiter or active jobs."""
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent 必须 >= 1")
+        async with self._condition:
+            self._max = max_concurrent
+            self._condition.notify_all()
+
     @asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
         """async-with 自动 acquire / release。
@@ -50,13 +58,15 @@ class ConcurrencyLimiter:
             async with limiter.slot():
                 await run_script(...)
         """
-        await self._sem.acquire()
-        self._active += 1
+        async with self._condition:
+            await self._condition.wait_for(lambda: self._active < self._max)
+            self._active += 1
         try:
             yield
         finally:
-            self._active -= 1
-            self._sem.release()
+            async with self._condition:
+                self._active -= 1
+                self._condition.notify_all()
 
 
 _limiter_singleton: ConcurrencyLimiter | None = None

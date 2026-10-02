@@ -42,6 +42,33 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _is_repeated_failure(db: Session, run: Any) -> bool:
+    """Compare with the previous execution chain, not this chain's retries."""
+    from app.db.models.run import Run
+    from app.services import settings_service
+
+    if not settings_service.get(db, "notify_on_first_failure_only"):
+        return False
+    root = run
+    visited: set[int] = set()
+    while getattr(root, "trigger_type", None) == "retry":
+        if root.id in visited or len(visited) > 100 or not root.parent_run_id:
+            return False
+        visited.add(root.id)
+        root = db.get(Run, root.parent_run_id)
+        if root is None or root.instance_id != run.instance_id:
+            return False
+    if not getattr(root, "id", None):
+        return False
+    previous = db.scalar(
+        select(Run.status).where(
+            Run.instance_id == run.instance_id, Run.id < root.id,
+            Run.status.in_(["success", "failure", "error", "timeout", "cancelled"]),
+        ).order_by(Run.id.desc()).limit(1)
+    )
+    return previous in {"failure", "error", "timeout"}
+
+
 # ============================================================
 # 匹配
 # ============================================================
@@ -176,6 +203,8 @@ async def dispatch_run_event(
         pool = _apprise_mod.get_pool()
 
     try:
+        if event in {"failure", "error", "timeout"} and _is_repeated_failure(db, run):
+            return 0
         script_id = _extract_script_id(db, run)
         instance_id = getattr(run, "instance_id", None)
         rules = match_rules(
@@ -290,19 +319,233 @@ async def dispatch_run_event(
 # 节点事件分发(node_offline 等)— 与 run 通知**完全隔离**
 # ============================================================
 async def dispatch_node_event(
-    db: Session,
-    node: Any,
-    event: str,
+    delivery_id: int,
     *,
+    session_factory: Any,
+    cipher: FernetCipher | None = None,
+    pool: _apprise_mod.AppriseClientPool | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Deliver one durable node event with no live DB transaction during IO.
+
+    Success is acknowledged per rule, failures get bounded exponential backoff.
+    A process failure after provider delivery and before receipt persistence may
+    retry (at-least-once); it must never silently mark an unsent event delivered.
+    """
+    import asyncio
+
+    from app.db.models.node import Node
+    from app.db.models.node_alert import NodeAlert, NodeAlertDelivery
+    from app.services.node_alert_service import TITLES, event_for
+    from app.services.node_metric_service import _aware
+
+    now = now or _utcnow()
+    with session_factory() as db:
+        delivery = db.get(NodeAlertDelivery, delivery_id)
+        if delivery is None or delivery.status not in {"pending", "failed"}:
+            return 0
+        if _aware(delivery.next_attempt_at) > now:
+            return 0
+        alert = db.get(NodeAlert, delivery.alert_id)
+        node = db.get(Node, alert.node_id) if alert is not None else None
+        rule = db.get(NotificationRule, delivery.rule_id) if delivery.rule_id is not None else None
+        channel = db.get(NotificationChannel, rule.channel_id) if rule is not None else None
+        if alert is None or node is None or not node.enabled or delivery.event != event_for(alert):
+            delivery.status = "cancelled"
+            db.commit()
+            return 0
+        if rule is None or channel is None or rule.scope != "global" or rule.event != delivery.event:
+            delivery.status = "cancelled"
+            db.commit()
+            return 0
+        if not rule.enabled or not channel.enabled:
+            delivery.next_attempt_at = now + timedelta(minutes=5)
+            db.commit()
+            return 0
+        # Node incidents have a per-node/rule throttle. One failed host must not
+        # consume another host's notification and falsely mark it delivered.
+        previous = db.scalar(select(NodeAlertDelivery.sent_at).join(NodeAlert).where(
+            NodeAlert.node_id == node.id,
+            NodeAlertDelivery.rule_id == rule.id,
+            NodeAlertDelivery.sent_at.is_not(None),
+        ).order_by(NodeAlertDelivery.sent_at.desc()).limit(1))
+        if previous is not None and rule.min_interval_sec:
+            next_allowed = _aware(previous) + timedelta(seconds=rule.min_interval_sec)
+            if next_allowed > now:
+                delivery.next_attempt_at = next_allowed
+                db.commit()
+                return 0
+        event = delivery.event
+        ctx = _templates_mod.build_node_context(node=node, event=event)
+        ctx["alert"] = {
+            "id": alert.id, "kind": alert.kind, "title": TITLES[alert.kind],
+            "value": alert.value, "threshold": alert.threshold,
+            "started_at": _aware(alert.started_at).isoformat(),
+            "resolved_at": _aware(alert.resolved_at).isoformat() if alert.resolved_at else None,
+            "duration_sec": max(0.0, ((_aware(alert.resolved_at) or now) - _aware(alert.started_at)).total_seconds()),
+        }
+        # Copy only the values needed for IO; do not carry attached ORM objects.
+        template, channel_id, channel_type, encrypted_url = rule.template, channel.id, channel.type, channel.apprise_url_blob
+        delivery.attempts += 1
+        delivery.next_attempt_at = now + timedelta(minutes=5)
+        db.commit()
+
+    error_code = None
+    ok = False
+    try:
+        if cipher is None:
+            from app.core.crypto import get_cipher
+
+            cipher = get_cipher()
+        if pool is None:
+            pool = _apprise_mod.get_pool()
+        apprise_url = cipher.decrypt(encrypted_url)
+        title, body = _templates_mod.render_node_notification(template, ctx)
+        ok, _latency, _provider_error = await asyncio.wait_for(pool.send(
+            channel_id=channel_id, channel_type=channel_type, apprise_url=apprise_url,
+            title=title, body=body, body_format="markdown",
+        ), timeout=30)
+        if not ok:
+            error_code = "provider_failed"
+    except TimeoutError:
+        error_code = "provider_timeout"
+    except Exception as exc:  # noqa: BLE001
+        error_code = "delivery_error"
+        logger.warning("节点通知投递失败 delivery={} type={}", delivery_id, type(exc).__name__)
+
+    with session_factory() as db:
+        delivery = db.get(NodeAlertDelivery, delivery_id)
+        if delivery is None:
+            return int(ok)
+        if ok:
+            delivery.status, delivery.sent_at, delivery.last_error = "sent", now, None
+            rule = db.get(NotificationRule, delivery.rule_id) if delivery.rule_id is not None else None
+            if rule is not None:
+                rule.last_fired_at = now
+        else:
+            delivery.status, delivery.last_error = "failed", error_code
+            delay = min(60 * 2 ** min(max(delivery.attempts - 1, 0), 6), 3600)
+            delivery.next_attempt_at = now + timedelta(seconds=delay)
+        db.commit()
+    return int(ok)
+
+
+async def dispatch_node_alerts(*, session_factory: Any, cipher: Any = None, pool: Any = None, now: datetime | None = None) -> int:
+    import asyncio
+
+    from app.db.models.node_alert import NodeAlert, NodeAlertDelivery
+
+    now = now or _utcnow()
+    with session_factory() as db:
+        due = list(db.execute(select(
+            NodeAlertDelivery.id, NodeAlert.node_id, NodeAlertDelivery.rule_id,
+        ).join(NodeAlert).where(
+            NodeAlertDelivery.status.in_(("pending", "failed")),
+            NodeAlertDelivery.next_attempt_at <= now,
+        ).order_by(NodeAlertDelivery.next_attempt_at, NodeAlertDelivery.id).limit(16)))
+    groups: dict[tuple[int, int | None], list[int]] = {}
+    for delivery_id, node_id, rule_id in due:
+        groups.setdefault((node_id, rule_id), []).append(delivery_id)
+    semaphore = asyncio.Semaphore(4)
+    results: list[int] = []
+
+    async def send_group(delivery_ids: list[int]) -> None:
+        # The single, non-overlapping health job must not race its own sibling
+        # CPU/memory/disk deliveries past the same node/rule throttle. Wait for
+        # each receipt before checking the next sibling's persisted sent_at.
+        # Other nodes/rules remain independently concurrent.
+        async with semaphore:
+            for delivery_id in delivery_ids:
+                results.append(await dispatch_node_event(
+                    delivery_id, session_factory=session_factory, cipher=cipher, pool=pool, now=now,
+                ))
+
+    try:
+        # Do not let slow channels consume the next minute's health assessment.
+        await asyncio.wait_for(asyncio.gather(*(send_group(ids) for ids in groups.values())), timeout=45)
+    except TimeoutError:
+        logger.warning("节点通知批次达到时间预算，剩余持久意图稍后重试")
+    return sum(results)
+
+
+# ============================================================
+# 接力事件分发(relay_activated)— 同样与 run 通知隔离
+# ============================================================
+async def dispatch_relay_event(
+    db: Session,
+    *,
+    primary: Any,
+    standby: Any,
+    node_slug: str,
+    event: str = "relay_activated",
     cipher: FernetCipher | None = None,
     pool: _apprise_mod.AppriseClientPool | None = None,
 ) -> int:
-    """节点级事件 → 匹配 ``scope=global`` 且 ``event`` 精确相等的规则并发送。
+    """接力激活事件 → 匹配 ``scope=global`` 且 ``event`` 相等的规则并发送。
 
-    **不走 ``match_rules``**(那是 run 语义、且白名单只认 run 事件),只查全局 +
-    该 node 事件的规则,用 node 上下文渲染。这样对已有 run 通知逻辑零影响。
+    接力是静默发生的(主节点掉线、备用实例接手),必须主动告知用户,否则用户会以为
+    还是主实例在跑。与 :func:`dispatch_node_event` 同款隔离路径,对 run 通知零影响。
 
     返回实际成功送达的渠道数。整体 try 兜住,失败只日志不抛。
+    """
+    try:
+        from app.db.models.node import Node  # noqa: PLC0415
+
+        script = _load_script(db, getattr(primary, "script_id", None))
+        standby_node_slug = "local"
+        standby_node_id = getattr(standby, "node_id", None)
+        if standby_node_id and standby_node_id != 1:
+            standby_node = db.get(Node, standby_node_id)
+            if standby_node is not None:
+                standby_node_slug = standby_node.slug
+
+        ctx = _templates_mod.build_relay_context(
+            primary=primary,
+            standby=standby,
+            script=script,
+            primary_node_slug=node_slug,
+            standby_node_slug=standby_node_slug,
+            event=event,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("build_relay_context 失败 event={} err={}", event, exc)
+        return 0
+
+    return await _dispatch_global_event(
+        db,
+        event=event,
+        ctx=ctx,
+        renderer=_templates_mod.render_relay_notification,
+        kind="relay",
+        subject=f"{getattr(primary, 'id', None)}→{getattr(standby, 'id', None)}",
+        cipher=cipher,
+        pool=pool,
+    )
+
+
+# ============================================================
+# 内部:global-scope 事件通用分发(node_offline / relay_activated 共用)
+# ============================================================
+async def _dispatch_global_event(
+    db: Session,
+    *,
+    event: str,
+    ctx: dict[str, Any],
+    renderer: Any,
+    kind: str,
+    subject: str | None,
+    cipher: FernetCipher | None = None,
+    pool: _apprise_mod.AppriseClientPool | None = None,
+) -> int:
+    """非 run 事件的通用分发。
+
+    **不走 ``match_rules``**(那是 run 语义、且白名单只认 run 事件),只查
+    ``scope=global`` + ``event`` 精确相等的规则,用调用方给的上下文与渲染函数。
+    这样对已有 run 通知逻辑零影响。
+
+    :param renderer: ``(rule.template, ctx) -> (title, body)``
+    :param kind: 日志用的事件族名(node / relay)
+    :param subject: 日志用的主体标识
     """
     if cipher is None:
         from app.core.crypto import get_cipher  # noqa: PLC0415
@@ -331,7 +574,6 @@ async def dispatch_node_event(
             ).all()
         }
 
-        ctx = _templates_mod.build_node_context(node=node, event=event)
         success_count = 0
         now = _utcnow()
         for rule in rules:
@@ -350,11 +592,11 @@ async def dispatch_node_event(
                 )
                 continue
             try:
-                title, body = _templates_mod.render_node_notification(
-                    rule.template, ctx
-                )
+                title, body = renderer(rule.template, ctx)
             except Exception as exc:  # noqa: BLE001
-                logger.error("渲染 node 通知模板失败 rule_id={} err={}", rule.id, exc)
+                logger.error(
+                    "渲染 {} 通知模板失败 rule_id={} err={}", kind, rule.id, exc
+                )
                 continue
 
             ok, latency_ms, err = await pool.send(
@@ -370,7 +612,8 @@ async def dispatch_node_event(
                 rule.last_fired_at = now
             else:
                 logger.warning(
-                    "node 通知发送失败 rule_id={} channel_id={} err={}",
+                    "{} 通知发送失败 rule_id={} channel_id={} err={}",
+                    kind,
                     rule.id,
                     channel.id,
                     err,
@@ -382,8 +625,9 @@ async def dispatch_node_event(
 
     except Exception as exc:  # noqa: BLE001
         logger.exception(
-            "dispatch_node_event 异常 node={} event={} err={}",
-            getattr(node, "slug", None),
+            "dispatch_{}_event 异常 subject={} event={} err={}",
+            kind,
+            subject,
             event,
             exc,
         )

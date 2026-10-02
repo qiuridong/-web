@@ -32,7 +32,21 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 # 共用枚举
 # ============================================================
 ScopeType = Literal["global", "script", "instance"]
-EventType = Literal["success", "failure", "error", "timeout", "any", "node_offline"]
+EventType = Literal[
+    "success",
+    "failure",
+    "error",
+    "timeout",
+    "any",
+    "node_offline",
+    "node_recovered",
+    "node_resource",
+    "node_normal",
+    "node_metrics",
+    "node_metrics_ok",
+    # 实例接力已启动(主节点掉线 → 备用实例代班);仅 scope=global 有意义
+    "relay_activated",
+]
 
 
 # ============================================================
@@ -150,6 +164,8 @@ class RuleCreateRequest(RuleBase):
 
     @model_validator(mode="after")
     def _check_scope_consistency(self) -> RuleCreateRequest:
+        if self.event.startswith("node_") and self.scope != "global":
+            raise ValueError("节点监控通知仅支持全局规则")
         if self.scope == "global":
             if self.script_id is not None or self.instance_id is not None:
                 raise ValueError("scope=global 时 script_id / instance_id 必须为空")

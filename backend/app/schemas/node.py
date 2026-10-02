@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.schemas.node_metric import AgentMetricsPayload
 
 
 # ============================================================
@@ -218,18 +220,27 @@ class AgentResultRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     success: bool
-    status: str = Field(
+    status: Literal["success", "failure", "error", "timeout", "cancelled"] = Field(
         ...,
         description="success / failure / error / timeout / cancelled",
     )
     exit_code: int | None = None
-    duration_ms: int | None = None
+    duration_ms: int | None = Field(default=None, ge=0)
     message: str = Field(default="", max_length=512)
     data: dict[str, Any] = Field(default_factory=dict)
-    stdout: str | None = None
-    stderr: str | None = None
+    stdout: str | None = Field(default=None, max_length=262144)
+    stderr: str | None = Field(default=None, max_length=262144)
     stdout_truncated: bool = False
     stderr_truncated: bool = False
+
+    @model_validator(mode="after")
+    def _terminal_contract(self) -> AgentResultRequest:
+        import json
+        if self.success != (self.status == "success"):
+            raise ValueError("success 与终态不一致")
+        if len(json.dumps(self.data, ensure_ascii=False).encode("utf-8")) > 16384:
+            raise ValueError("结果数据超过 16 KiB")
+        return self
 
 
 class AgentStdoutRequest(BaseModel):
@@ -256,12 +267,23 @@ class AgentStdoutRequest(BaseModel):
 
 
 class AgentHeartbeatRequest(BaseModel):
-    """``POST /agent/heartbeat`` 请求体。"""
+    """``POST /agent/heartbeat`` 请求体。
+
+    ``metrics`` 由 agent >= 1.2.0 上报(资源指标,支撑 /monitor 页)。
+    老版本 agent 不发这个字段 —— 它是可选的,不影响心跳。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     version: str | None = Field(default=None, max_length=32)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    metrics: AgentMetricsPayload | None = None
+
+    @field_validator("metrics", mode="before")
+    @classmethod
+    def _optional_metrics(cls, value: Any) -> Any:
+        # Optional telemetry is best-effort; malformed telemetry is not a lost heartbeat.
+        return value if isinstance(value, (dict, AgentMetricsPayload)) else None
 
 
 class AgentHeartbeatResponse(BaseModel):
@@ -270,6 +292,7 @@ class AgentHeartbeatResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ok: bool = True
+    execution_protocol_version: int = 2
     server_time: datetime
     node_id: int
     node_slug: str

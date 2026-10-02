@@ -5,9 +5,43 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import os
+import tempfile
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
+
+def pytest_configure(config):
+    """Isolate defaults before collection imports any application modules.
+
+    Individual tests may still override SessionLocal. This prevents a forgotten
+    override/shared client from discovering real scripts or loading a real key.
+    """
+    temporary = tempfile.TemporaryDirectory(prefix="panel-pytest-", ignore_cleanup_errors=True)
+    root = Path(temporary.name)
+    values = {
+        "ENVIRONMENT": "test", "COOKIE_SECURE": "false",
+        "DATABASE_URL": f"sqlite:///{(root / 'test.sqlite3').as_posix()}",
+        "SCHEDULER_DB_URL": f"sqlite:///{(root / 'scheduler.sqlite3').as_posix()}",
+        "APP_DATA_DIR": str(root), "SCRIPTS_DIR": str(root / "scripts"),
+        "LOGS_DIR": str(root / "logs"), "ENCRYPTION_KEY_PATH": str(root / "key"),
+    }
+    config._panel_test_runtime = temporary
+    config._panel_test_env = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+
+
+def pytest_unconfigure(config):
+    for key, value in getattr(config, "_panel_test_env", {}).items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    temporary = getattr(config, "_panel_test_runtime", None)
+    if temporary is not None:
+        temporary.cleanup()
 
 
 @pytest.fixture(scope="session")
@@ -18,6 +52,10 @@ def app_factory():
     `app.config.get_settings` 后再 import `app.main.create_app`。
     """
     from app.main import create_app
+    from app.db.base import Base
+    from app.db.session import engine
+
+    Base.metadata.create_all(engine)
 
     return create_app
 

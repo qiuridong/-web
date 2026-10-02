@@ -17,9 +17,9 @@ MVP-2 Bundle 分发:`进度/变更/2026-05-25-通知UI增强+脚本同步Pull方
 
 并发与租约
 ----------
-v1 简化:不做"任务 lease + 超时回收"。假设:
-- agent 始终在线;若 agent 拉走 task 后崩,run 永远 stuck running(用户 UI 手动 cancel)
-- MVP-2 加 lease + 超时 / 重派
+领取后不自动重派不确定的业务任务，避免重复签到。Agent 1.4 持久化已生成的
+终态回执，服务端幂等接收；执行中硬掉电、尚未落回执的任务仍需核对，不承诺
+外部业务 exactly-once。取消请求须由执行端确认，离线不伪装成已终止。
 """
 from __future__ import annotations
 
@@ -30,12 +30,12 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Response, status
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.core.crypto import get_cipher
-from app.core.exceptions import RunNotFound, ScriptNotFound, ValidationError
+from app.core.exceptions import ConflictError, RunNotFound, ScriptNotFound, ValidationError
 from app.db.models.instance import Instance
 from app.db.models.node import Node
 from app.db.models.run import Run
@@ -46,6 +46,7 @@ from app.middleware.agent_auth import AgentNode
 from app.runner.log_broker import get_log_broker
 from app.scheduler.executor import _extract_env_passthrough
 from app.scheduler.retry import compute_retry_delay, should_retry
+from app.scheduler.retry_guard import cancel_obsolete_retry, retry_obsolete_reason
 from app.schemas.node import (
     AgentHeartbeatRequest,
     AgentHeartbeatResponse,
@@ -57,8 +58,7 @@ from app.schemas.node import (
     AgentTaskPayload,
     PendingActions,
 )
-from app.scheduler.executor import _extract_env_passthrough
-from app.services import node_service, script_upload_service
+from app.services import node_metric_service, node_service, script_upload_service
 
 router = APIRouter(prefix="/agent", tags=["agent"])
 
@@ -175,12 +175,14 @@ def _schedule_remote_retry(db: Session, run: Run, instance: Instance | None) -> 
             retry_interval_sec=int(instance.retry_interval_sec or 1),
             attempt=attempt,
         )
-        scheduler.schedule_retry(
+        scheduled = scheduler.schedule_retry(
             instance_id=instance.id,
             parent_run_id=run.id,
             next_attempt=attempt + 1,
             delay_sec=delay,
         )
+        if scheduled is False:
+            return False
         logger.info(
             "agent.result: 已调度远程重试 run={} delay={}s next_attempt={}",
             run.id,
@@ -199,13 +201,22 @@ def _pluck_pending_task(db: Session, node_slug: str) -> Run | None:
     并发安全:SQLite + flush 已保证同进程内一次只翻一行(MemoryJobStore + 单 uvicorn worker)。
     """
     host_marker = f"node:{node_slug}"[:64]
-    run = db.scalars(
-        select(Run)
-        .where(Run.status == "pending", Run.host == host_marker)
-        .order_by(Run.id)
-        .limit(1)
-    ).first()
-    return run
+    while True:
+        run = db.scalars(
+            select(Run)
+            .where(Run.status == "pending", Run.host == host_marker)
+            .order_by(Run.id)
+            .limit(1)
+        ).first()
+        if run is None or run.trigger_type != "retry":
+            return run
+        reason = retry_obsolete_reason(db, run.instance_id, run.parent_run_id)
+        if not reason:
+            return run
+        cancel_obsolete_retry(run, reason)
+        db.commit()
+        get_log_broker().close(run.id)
+        logger.info("agent.poll: 取消已过期 retry run={} reason={}", run.id, reason)
 
 
 def _build_task_payload(db: Session, run: Run) -> AgentTaskPayload | None:
@@ -304,8 +315,13 @@ async def agent_poll(
                     run.duration_ms = 0
                     db.commit()
                     continue
-                run.status = "running"
-                run.started_at = _utcnow()
+                claimed = db.execute(update(Run).where(
+                    Run.id == run.id, Run.status == "pending",
+                    Run.cancel_requested_at.is_(None),
+                ).values(status="running", started_at=_utcnow()))
+                if not claimed.rowcount:
+                    db.rollback()
+                    continue
                 db.commit()
                 logger.info(
                     "agent.poll: node {!r} 拉走 run {} (instance {})",
@@ -361,6 +377,10 @@ async def agent_stdout(
             f"该 run 不属于节点 {node.slug!r}",
             details={"run_id": run_id, "run_host": run.host},
         )
+
+    # A late reader must not reopen a closed SSE channel or alter acknowledged history.
+    if run.status != "running" or run.result_received_at is not None:
+        return
 
     # 1) SSE 实时转发
     broker = get_log_broker()
@@ -426,32 +446,41 @@ async def agent_result(
             details={"run_id": run_id, "run_host": run.host},
         )
 
-    # 已被 cancel?(用户手动 cancel 过)— 保持 cancelled 状态
-    already_cancelled = run.status == "cancelled"
+    # A terminal response is an acknowledgement, not another execution. This
+    # also protects historical rows predating result_received_at.
+    if run.result_received_at is not None or run.status in {
+        "success", "failure", "error", "timeout", "cancelled",
+    }:
+        return
+    if run.status != "running":
+        raise ConflictError("任务尚未领取，不能提交终态")
     finished_at = _utcnow()
-
-    if not already_cancelled:
-        run.status = payload.status
-        run.exit_code = payload.exit_code
-        run.result_message = (payload.message or "")[:512]
-    # 不论 cancel 与否,都把 stdout/stderr 收上来
+    # Compare-and-set in the same transaction as the counters. Concurrent
+    # retries can both read running, but only one may accept the receipt.
+    accepted = db.execute(update(Run).where(
+        Run.id == run_id, Run.status == "running", Run.result_received_at.is_(None),
+    ).values(status=payload.status, exit_code=payload.exit_code,
+             result_message=(payload.message or "")[:512],
+             finished_at=finished_at, result_received_at=finished_at))
+    if not accepted.rowcount:
+        db.rollback()
+        return
+    db.refresh(run)
     if payload.stdout is not None:
-        # 用 agent 上报的完整 stdout 覆盖(已经累计过 stdout/stderr 增量也无所谓)
-        run.stdout = payload.stdout
-        run.stdout_truncated = bool(payload.stdout_truncated)
+        raw = payload.stdout.encode("utf-8")
+        run.stdout = raw[-262144:].decode("utf-8", errors="replace")
+        run.stdout_truncated = payload.stdout_truncated or len(raw) > 262144
     if payload.stderr is not None:
-        run.stderr = payload.stderr
-        run.stderr_truncated = bool(payload.stderr_truncated)
-    if not already_cancelled or run.finished_at is None:
-        run.finished_at = finished_at
-    if not already_cancelled or run.duration_ms is None:
-        if payload.duration_ms is not None:
-            run.duration_ms = payload.duration_ms
-        elif run.started_at is not None:
-            started = run.started_at
-            if started.tzinfo is None:
-                started = started.replace(tzinfo=timezone.utc)
-            run.duration_ms = int((finished_at - started).total_seconds() * 1000)
+        raw = payload.stderr.encode("utf-8")
+        run.stderr = raw[-262144:].decode("utf-8", errors="replace")
+        run.stderr_truncated = payload.stderr_truncated or len(raw) > 262144
+    if payload.duration_ms is not None:
+        run.duration_ms = payload.duration_ms
+    elif run.started_at is not None:
+        started = run.started_at
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        run.duration_ms = max(0, int((finished_at - started).total_seconds() * 1000))
 
     # 写 result_data
     if payload.data:
@@ -469,13 +498,29 @@ async def agent_result(
     # 同步 instance 冗余字段
     instance = db.get(Instance, run.instance_id)
     if instance is not None:
-        instance.last_run_id = run.id
-        instance.last_run_status = run.status
-        instance.last_run_at = run.finished_at or run.started_at
+        newer = db.scalar(select(Run.id).where(
+            Run.instance_id == instance.id, Run.id > run.id,
+        ).limit(1))
+        if newer is None:
+            instance.last_run_id = run.id
+            instance.last_run_status = run.status
+            instance.last_run_at = run.finished_at or run.started_at
         instance.total_runs = (instance.total_runs or 0) + 1
         if run.status == "success":
             instance.total_successes = (instance.total_successes or 0) + 1
 
+    # Record retry intent before acknowledging a result. If the process exits
+    # before registering the in-memory job, startup restores this exact intent.
+    attempt = _remote_run_attempt(db, run)
+    if instance is not None and should_retry(
+        success=run.status == "success", status=run.status, attempt=attempt,
+        max_retries=int(instance.max_retries or 0),
+    ) and not retry_obsolete_reason(db, instance.id, run.id):
+        from datetime import timedelta
+        run.retry_at = finished_at + timedelta(seconds=compute_retry_delay(
+            retry_interval_sec=int(instance.retry_interval_sec or 1), attempt=attempt,
+        ))
+        run.retry_attempt = attempt + 1
     db.commit()
 
     # SSE 广播终态 + 关 broker
@@ -499,6 +544,7 @@ async def agent_result(
             pass
 
     will_retry = _schedule_remote_retry(db, run, instance)
+    will_retry = will_retry or run.retry_at is not None
 
     # 触发通知(safe wrapped — 不影响 agent 路径)
     if not will_retry:
@@ -525,6 +571,16 @@ async def agent_result(
 # ============================================================
 # heartbeat — agent 心跳
 # ============================================================
+@router.get("/runs/{run_id}/control", summary="Agent 查询持久化取消请求")
+def agent_run_control(run_id: int, node: AgentNode, db: DBSession) -> dict[str, bool]:
+    run = db.get(Run, run_id)
+    if run is None:
+        raise RunNotFound("任务不存在")
+    if run.host != f"node:{node.slug}"[:64]:
+        raise ValidationError("任务不属于当前节点")
+    return {"cancel_requested": run.cancel_requested_at is not None or run.status == "cancelled"}
+
+
 @router.post(
     "/heartbeat",
     response_model=AgentHeartbeatResponse,
@@ -537,15 +593,42 @@ async def agent_heartbeat(
 ) -> AgentHeartbeatResponse:
     """agent 心跳。
 
-    - middleware 已经在 ``authenticate_agent`` 内更新 ``last_seen_at``,这里只是
-      再次刷新 + 顺便存 ``version / metadata``
+    - ``last_seen_at`` **只**在这里更新(``authenticate_agent`` 故意不写,
+      避免 poll + heartbeat 并发时 SQLite 撞写锁)→ 节点"在线"判定完全依赖
+      本端点 30s 一次的调用,勿在别处随意加写
+    - 顺便存 ``version / metadata``
     """
-    node_service.update_heartbeat(
+    heartbeat_node = node_service.update_heartbeat(
         db,
         node.id,
         version=payload.version,
         metadata=payload.metadata,
     )
+    verified_digest = getattr(node, "_verified_token_digest", None)
+    if verified_digest and (heartbeat_node.auth_token_hash or "").startswith("$2"):
+        heartbeat_node.auth_token_legacy_hash = heartbeat_node.auth_token_hash
+        heartbeat_node.auth_token_hash = verified_digest
+    # 资源指标(agent >= 1.2.0)。写在同一个事务里 —— 心跳本来就要写
+    # last_seen_at,合并成一次提交,避免 SQLite 多一次写锁争用。
+    # 采集失败/旧 agent 不带 metrics 时 payload.metrics 为 None,跳过即可,
+    # **绝不能因为指标问题让心跳失败** —— 那会直接导致节点误判离线。
+    if payload.metrics is not None:
+        try:
+            # Keep a failed optional telemetry INSERT from poisoning the outer
+            # heartbeat transaction. Roll back the savepoint, not last_seen_at.
+            with db.begin_nested():
+                row = node_metric_service.record_metrics(db, node.id, payload.metrics)
+            node_service.update_metric_receipt(
+                heartbeat_node,
+                observed=row is not None,
+                sample_at=row.ts if row is not None else None,
+                error=None if row is not None else "empty_sample",
+            )
+        except Exception as exc:  # noqa: BLE001
+            node_service.update_metric_receipt(heartbeat_node, observed=False, error="storage_error")
+            logger.warning(
+                "节点 {} 指标落库失败(心跳继续): {}", node.id, type(exc).__name__
+            )
     db.commit()
     return AgentHeartbeatResponse(
         ok=True,

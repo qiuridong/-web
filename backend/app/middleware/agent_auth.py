@@ -7,7 +7,7 @@ MVP-1 远程 agent,设计稿:`进度/设计/远程VPS脚本执行调研.md` § 5
 - agent 端调用 ``/api/v1/agent/*`` 时携带 ``Authorization: Bearer sa_xxx``
 - 校验流程:
   1. 从 ``Authorization`` 头取 token
-  2. 调 ``node_service.authenticate_agent(db, token)`` 全表 bcrypt 校验
+  2. 调 ``node_service.authenticate_agent(db, token)`` 摘要索引校验（兼容旧 bcrypt）
   3. 命中 → 注入 ``request.state.agent_node``,返回 ``Node``
   4. 未命中 → 抛 ``AuthError`` 401(由 ``error_handler`` 兜底)
 

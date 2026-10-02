@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -39,6 +39,9 @@ class SettingItem(BaseModel):
     is_secret: bool = False
     updated_at: datetime | None = None
     updated_by: int | None = None
+    applies: Literal["immediate", "next_run", "next_login", "restart"] = Field(
+        default="immediate", description="设置生效时机;当前执行不会被中断",
+    )
 
 
 class SettingListResponse(BaseModel):

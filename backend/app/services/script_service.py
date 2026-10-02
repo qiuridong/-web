@@ -25,9 +25,10 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 from sqlalchemy import case, func, or_, select
@@ -35,8 +36,12 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import ScriptNotFound
 from app.db.models.instance import Instance
+from app.db.models.run import Run
 from app.db.models.script import Script
+from app.plugins.icon import load_script_icon
 from app.plugins.scanner import scan_scripts_dir
+from app.schemas.common import as_utc
+from app.services import settings_service
 
 if TYPE_CHECKING:
     from app.plugins.manifest import Manifest
@@ -174,6 +179,68 @@ def list_scripts_with_counts(
     return items, total
 
 
+#: 失败柱包含的终态;cancelled 计入成功率分母但不画成失败(与仪表盘口径一致)
+_FAILURE_STATUSES = frozenset({"failure", "error", "timeout"})
+_UNFINISHED_STATUSES = frozenset({"pending", "running"})
+ACTIVITY_DAYS = 14
+
+
+def script_run_stats(
+    db: Session,
+    slugs: list[str],
+    *,
+    now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """按设置时区统计每个脚本近 14 天每日成功/失败次数与近 7 天成功率。
+
+    - ``daily_14d``:长度恒为 14,末位是今天;没有执行的日子为 0
+    - ``success_rate_7d``:近 7 个自然日终态里的成功占比;没有终态时为 ``None``
+      (前端显示「暂无数据」,不把没跑过当成 0%)
+    """
+    if not slugs:
+        return {}
+    user_tz = ZoneInfo(settings_service.get(db, "timezone"))
+    today = (now or _utcnow()).astimezone(user_tz).date()
+    first_day = today - timedelta(days=ACTIVITY_DAYS - 1)
+    week_start = today - timedelta(days=6)
+    since = datetime(first_day.year, first_day.month, first_day.day, tzinfo=user_tz).astimezone(timezone.utc)
+    days = [first_day + timedelta(days=i) for i in range(ACTIVITY_DAYS)]
+    buckets: dict[str, dict[date, list[int]]] = {slug: {d: [0, 0] for d in days} for slug in slugs}
+    week: dict[str, list[int]] = {slug: [0, 0] for slug in slugs}  # [success, terminal]
+
+    rows = db.execute(
+        select(Run.script_slug, Run.started_at, Run.status).where(
+            Run.script_slug.in_(slugs), Run.started_at >= since
+        )
+    ).all()
+    for slug, started_at, status in rows:
+        if started_at is None or slug not in buckets:
+            continue
+        day = as_utc(started_at).astimezone(user_tz).date()
+        bucket = buckets[slug].get(day)
+        if bucket is None:
+            continue
+        if status == "success":
+            bucket[0] += 1
+        elif status in _FAILURE_STATUSES:
+            bucket[1] += 1
+        if day >= week_start and status not in _UNFINISHED_STATUSES:
+            week[slug][1] += 1
+            if status == "success":
+                week[slug][0] += 1
+
+    return {
+        slug: {
+            "daily_14d": [
+                {"date": d.isoformat(), "success": counts[0], "failure": counts[1]}
+                for d, counts in buckets[slug].items()
+            ],
+            "success_rate_7d": round(week[slug][0] / week[slug][1], 4) if week[slug][1] else None,
+        }
+        for slug in slugs
+    }
+
+
 def get_script_by_slug(db: Session, slug: str) -> Script:
     """按 slug 取单个;不存在抛 :class:`ScriptNotFound`。"""
     script = db.scalars(select(Script).where(Script.slug == slug)).one_or_none()
@@ -204,7 +271,8 @@ def get_script_detail(db: Session, slug: str) -> dict[str, Any]:
     - ``fields_schema``:从 ``fields_schema_json`` 反序列化的列表
     - ``requirements_present``:同目录是否存在 ``requirements.txt``
     - ``readme_md``:同目录 ``README.md`` 原文(若存在);否则 ``None``
-    - ``icon_url``:暂不暴露静态目录,统一返回 ``None``(前端可显示默认图标)
+    - ``icon_url``:暂不暴露静态目录,统一返回 ``None``
+    - ``icon_svg`` / ``daily_14d`` / ``success_rate_7d``:同列表,供详情页头部
     """
     script = get_script_by_slug(db, slug)
 
@@ -231,9 +299,9 @@ def get_script_detail(db: Session, slug: str) -> dict[str, Any]:
         except OSError as exc:
             logger.warning("README.md 读取失败 path={} err={}", readme_path, exc)
 
-    # icon_url:v1 不暴露静态目录(后端没挂 /static),先返回 None
-    # 后续若挂上 StaticFiles,这里改成 f"/static/scripts/{slug}/{icon_rel}"
+    # icon_url:不暴露静态目录;图标以校验后的 SVG 原文(icon_svg)返回
     icon_url: str | None = None
+    run_stats = script_run_stats(db, [script.slug])[script.slug]
 
     instance_count = _count_instances_for(db, script.id)
 
@@ -288,6 +356,8 @@ def get_script_detail(db: Session, slug: str) -> dict[str, Any]:
         "requirements_present": requirements_present,
         "readme_md": readme_md,
         "icon_url": icon_url,
+        "icon_svg": script.icon_svg,
+        **run_stats,
     }
 
 
@@ -326,8 +396,11 @@ def upsert_script(
     - 存在 + hash 不同 → UPDATE 全部字段,返回 ``(updated, False, True)``
 
     scanner 据此判断 ``added`` / ``updated``。
+
+    图标不参与 manifest hash:每次扫描都重新读取,图标文件单独更新也能生效。
     """
     now = _utcnow()
+    icon_svg = load_script_icon(Path(manifest_path).parent, manifest.icon)
     existing = db.scalars(
         select(Script).where(Script.slug == manifest.slug)
     ).one_or_none()
@@ -348,6 +421,7 @@ def upsert_script(
             enabled=True,
             manifest_path=manifest_path,
             manifest_hash=manifest_hash,
+            icon_svg=icon_svg,
             last_scanned_at=now,
         )
         db.add(new)
@@ -357,8 +431,10 @@ def upsert_script(
 
     # —— 已存在 ——
     if existing.manifest_hash == manifest_hash:
-        # 内容未变,只更新 last_scanned_at(轻量)
+        # 内容未变,只更新 last_scanned_at 与图标(轻量)
         existing.last_scanned_at = now
+        if existing.icon_svg != icon_svg:
+            existing.icon_svg = icon_svg
         db.flush()
         return existing, False, False
 
@@ -374,6 +450,7 @@ def upsert_script(
     existing.requires_secret = manifest.requires_secret
     existing.manifest_path = manifest_path
     existing.manifest_hash = manifest_hash
+    existing.icon_svg = icon_svg
     existing.last_scanned_at = now
     db.flush()
     logger.info("更新脚本 slug={} version={}", existing.slug, existing.version)

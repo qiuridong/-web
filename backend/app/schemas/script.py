@@ -18,6 +18,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.common import UTCDateTime
+
 
 class ScriptOption(BaseModel):
     """select / multiselect 选项(详情响应 fields_schema 中)。"""
@@ -61,6 +63,14 @@ class FieldDefinition(BaseModel):
     json_schema: str | None = Field(default=None, alias="schema")
 
 
+class ScriptDailyStat(BaseModel):
+    """某个自然日(设置时区)的执行结果计数。失败包含 failure / error / timeout。"""
+
+    date: str = Field(..., description="YYYY-MM-DD")
+    success: int = Field(..., ge=0)
+    failure: int = Field(..., ge=0)
+
+
 class ScriptListItem(BaseModel):
     """``GET /scripts`` 列表响应单项。"""
 
@@ -78,11 +88,19 @@ class ScriptListItem(BaseModel):
     instance_enabled_count: int = 0
     # 脚本级执行聚合(从其实例的冗余字段汇总;无运行则为 None/0 → 前端"尚未执行")
     last_run_at: datetime | None = None
-    next_run_at: datetime | None = None
+    next_run_at: UTCDateTime | None = None
     last_run_status: str | None = None
     total_runs: int = 0
     total_successes: int = 0
     last_scanned_at: datetime
+    # —— 展示用聚合(2026-10 前端重构)——
+    icon_svg: str | None = Field(default=None, description="脚本自带 SVG 图标(扫描时校验);无则 null")
+    success_rate_7d: float | None = Field(
+        default=None, ge=0.0, le=1.0, description="近 7 个自然日终态成功率;没有终态执行为 null"
+    )
+    daily_14d: list[ScriptDailyStat] = Field(
+        default_factory=list, description="近 14 天每日成功/失败次数,末位是今天(设置时区)"
+    )
 
 
 class ScriptListResponse(BaseModel):
@@ -114,7 +132,7 @@ class ScriptDetail(BaseModel):
     instance_enabled_count: int = 0
     # 脚本级执行聚合(同列表)
     last_run_at: datetime | None = None
-    next_run_at: datetime | None = None
+    next_run_at: UTCDateTime | None = None
     last_run_status: str | None = None
     total_runs: int = 0
     total_successes: int = 0
@@ -135,8 +153,11 @@ class ScriptDetail(BaseModel):
     )
     icon_url: str | None = Field(
         default=None,
-        description="icon 静态访问 URL(``/static/scripts/<slug>/<icon_rel>``);若文件缺失则为 None",
+        description="保留字段,恒为 None;图标见 ``icon_svg``",
     )
+    icon_svg: str | None = Field(default=None, description="脚本自带 SVG 图标(扫描时校验);无则 null")
+    success_rate_7d: float | None = Field(default=None, ge=0.0, le=1.0)
+    daily_14d: list[ScriptDailyStat] = Field(default_factory=list)
 
 
 class ScanError(BaseModel):

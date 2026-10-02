@@ -24,13 +24,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import and_, delete, func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.core.exceptions import (
     RunNotFound,
     ValidationError,
 )
+from app.db.models.instance import Instance
 from app.db.models.run import Run
 
 
@@ -55,6 +56,7 @@ def _utcnow() -> datetime:
 def list_runs(
     db: Session,
     *,
+    node_id: int | None = None,
     instance_id: int | None = None,
     script_slug: str | None = None,
     status: str | None = None,
@@ -76,6 +78,17 @@ def list_runs(
     返回 ``(items, total)``;调用方负责裁剪 stdout/stderr。
     """
     conds: list[Any] = []
+    if node_id is not None:
+        from app.core.exceptions import NotFoundError
+        from app.db.models.node import Node
+
+        node = db.get(Node, node_id)
+        if node is None:
+            raise NotFoundError("节点不存在")
+        conds.append(
+            or_(Run.host.is_(None), ~Run.host.startswith("node:"))
+            if node_id == 1 else Run.host == f"node:{node.slug}"
+        )
     if instance_id is not None:
         conds.append(Run.instance_id == instance_id)
     if script_slug:
@@ -93,7 +106,10 @@ def list_runs(
 
     count_stmt = select(func.count()).select_from(Run)
     # selectinload(Run.instance) — 避免列表渲染时按行 lazy-load instance(audit High #6)
-    list_stmt = select(Run).options(selectinload(Run.instance))
+    list_stmt = select(Run).options(
+        selectinload(Run.instance).selectinload(Instance.script),
+        defer(Run.stdout), defer(Run.stderr), defer(Run.result_data_json),
+    )
     if where_clause is not None:
         count_stmt = count_stmt.where(where_clause)
         list_stmt = list_stmt.where(where_clause)
@@ -138,20 +154,13 @@ def cancel_run(
     run_id: int,
     scheduler: Any | None = None,
 ) -> Run:
-    """取消一个 pending/running 的 run。
+    """Persist cancellation intent, and only finalize work that never started.
 
-    步骤
-    ----
-    1. 校验 run 存在
-    2. 校验状态是 pending 或 running(否则 422)
-    3. **若有 scheduler 且暴露了 ``cancel_run(run_id)`` 接口** — 调它发取消信号
-       (scheduler/executor 内部应:对 running 子进程 SIGTERM → 5s → SIGKILL;
-        对 pending 直接拒绝起进程)
-    4. 翻 DB 状态为 ``cancelled``,补 ``finished_at`` / ``duration_ms``
-       (executor 的"真正终止"也会再次写一遍,本调用幂等)
-    5. 返回更新后的 Run
-
-    ``scheduler=None`` 兜底:6A 尚未接入时仅翻状态,保证 API 可用。
+    Pending cancellation races atomically with the executor's claim. Running
+    work retains its status until the local process or remote Agent confirms
+    termination. This service commits intent BEFORE signaling (otherwise a
+    SQLite writer can deadlock the executor that reports termination).
+    scheduler=None still persists intent; it never pretends a process stopped.
     """
     run = get_run(db, run_id)
     if run.status not in RUN_STATUS_ACTIVE:
@@ -164,7 +173,36 @@ def cancel_run(
             },
         )
 
-    # 1) 通知 scheduler/executor 真正停止子进程
+    # Cancel pending work atomically against the executor's claim. Running work
+    # remains running until the executor/Agent confirms termination; never make
+    # the UI claim that a remote process stopped merely by changing a DB row.
+    now = _utcnow()
+    pending = db.execute(update(Run).where(
+        Run.id == run_id, Run.status == "pending",
+    ).values(status="cancelled", cancel_requested_at=now, finished_at=now,
+             duration_ms=0, result_received_at=now))
+    if pending.rowcount:
+        db.commit()
+        db.refresh(run)
+        from app.runner.log_broker import get_log_broker
+        get_log_broker().close(run_id)
+        return run
+
+    db.execute(update(Run).where(
+        Run.id == run_id, Run.status == "running", Run.cancel_requested_at.is_(None),
+    ).values(cancel_requested_at=now))
+    # Release the SQLite writer BEFORE waiting for process termination.
+    db.commit()
+    db.refresh(run)
+    if run.status != "running":
+        if run.cancel_requested_at is None:
+            raise ValidationError("任务已结束或移交接力，未发出取消；请刷新运行记录")
+        return run
+    if (run.host or "").startswith("node:"):
+        return run
+
+    # Local executor signals are best effort; the durable intent covers the
+    # small window between claiming a run and registering its subprocess.
     if scheduler is not None:
         cancel_fn = getattr(scheduler, "cancel_run", None)
         if callable(cancel_fn):
@@ -173,30 +211,17 @@ def cancel_run(
             except Exception as exc:  # noqa: BLE001
                 # 调度器内部错误不阻塞 DB 状态更新 — 至少 UI 看得到 cancelled
                 logger.warning(
-                    "scheduler.cancel_run 抛错(忽略),仅翻 DB 状态 run_id={} err={}",
+                    "取消请求已保存，但本地终止信号失败 run_id={} err={}",
                     run_id,
                     exc,
                 )
         else:
             logger.debug(
-                "scheduler 无 cancel_run 接口,仅翻 DB 状态 run_id={}", run_id
+                "取消请求已保存，等待执行端确认 run_id={}", run_id
             )
 
-    # 2) 翻 DB 状态
-    now = _utcnow()
-    run.status = "cancelled"
-    if run.finished_at is None:
-        run.finished_at = now
-    if run.duration_ms is None and run.started_at is not None:
-        # started_at 可能是 naive(SQLite),做一次兼容
-        started = run.started_at
-        if started.tzinfo is None:
-            started = started.replace(tzinfo=timezone.utc)
-        delta = now - started
-        run.duration_ms = max(0, int(delta.total_seconds() * 1000))
-    db.flush()
-
-    logger.info("取消 run run_id={} previous_status=via_status_check", run_id)
+    db.refresh(run)
+    logger.info("请求取消 run run_id={} status={}", run_id, run.status)
     return run
 
 

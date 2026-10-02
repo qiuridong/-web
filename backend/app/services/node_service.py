@@ -10,21 +10,25 @@ MVP-1 远程 agent 架构,设计稿:`进度/设计/远程VPS脚本执行调研.m
 - :func:`update_node` 改 name/description/enabled
 - :func:`delete_node` is_local=1 不可删;有关联 instance 时阻止
 - :func:`regenerate_token` 返回新明文 token,旧 token 立即失效
-- :func:`authenticate_agent` 给 middleware 用:Bearer token → Node | None;
-  顺便更新 ``last_seen_at``
+- :func:`authenticate_agent` 给 middleware 用:Bearer token → Node | None
+  (不更新 ``last_seen_at``,专责在 :func:`update_heartbeat`,避免与 poll 撞写锁)
 - :func:`update_heartbeat` agent heartbeat 时调,更新 version + metadata
 - :func:`ensure_local_node` 启动时调,确保 id=1 / slug='local' 存在(idempotent)
 
 设计要点
 --------
 - token 格式:``sa_<32 url-safe chars>``,256 bits 熵
-- 存表用 bcrypt(token);校验时全表扫(N < 10,可接受)
+- 新 token 存 SHA-256 摘要并按索引查找；旧 bcrypt 在成功心跳时原地升级，token 本身不变
 - agent 端 token 一次性返回明文 → 前端弹窗显示 → 关闭后 DB 只剩 hash
-- last_seen_at 用 UTC,UI 端按节点 enabled + last_seen_at > 60s 判离线
+- last_seen_at 用 UTC,UI 端按节点 enabled + last_seen_at > 150s 判离线
+  (见 is_node_online;通知告警另走 tasks/node_health.py 300s+2 次确认)
 """
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
+import re
 import secrets
 from datetime import datetime, timezone
 from typing import Any
@@ -68,12 +72,14 @@ def _generate_token() -> str:
 
 
 def _hash_token(token: str) -> str:
-    """bcrypt 哈希 token,与密码同处理(共用 bcrypt.gensalt)。"""
-    return hash_password(token)
+    """256-bit random API tokens use an indexed digest, unlike human passwords."""
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _verify_token(token: str, hashed: str) -> bool:
     """bcrypt 校验 token 是否匹配 hash。"""
+    if hashed.startswith("sha256:"):
+        return hmac.compare_digest(_hash_token(token), hashed)
     return verify_password(token, hashed)
 
 
@@ -151,6 +157,7 @@ def create_node(
         description=description,
         is_local=False,
         auth_token_hash=token_hash,
+        auth_token_legacy_hash=hash_password(token),
         enabled=True,
     )
     db.add(node)
@@ -243,6 +250,7 @@ def regenerate_token(db: Session, node_id: int) -> str:
         )
     token = _generate_token()
     node.auth_token_hash = _hash_token(token)
+    node.auth_token_legacy_hash = hash_password(token)
     db.flush()
     logger.info("重新生成节点 token id={} slug={}", node_id, node.slug)
     return token
@@ -256,27 +264,36 @@ def authenticate_agent(db: Session, token: str | None) -> Node | None:
 
     校验流程:
     1. token 形态正确(以 ``sa_`` 开头)
-    2. 全表扫所有 ``enabled=True AND is_local=False`` 的节点,bcrypt 校验
-    3. 命中后更新 ``last_seen_at`` 并返回 Node;未命中返 None
+    2. 先按摘要索引查找；仅旧 bcrypt 节点需要兼容校验
+    3. 返回 Node；鉴权不写库，旧摘要升级与 last_seen 均复用心跳事务
 
     :returns: 成功 → Node 对象;失败 → None
     """
     if not token:
         return None
-    if not token.startswith(TOKEN_PREFIX):
+    if not re.fullmatch(r"sa_[A-Za-z0-9_-]{43}", token):
         return None
+    digest = _hash_token(token)
+    direct = db.scalar(select(Node).where(
+        Node.auth_token_hash == digest, Node.is_local.is_(False), Node.enabled.is_(True),
+    ))
+    if direct is not None:
+        return direct
     # 拿出所有候选节点(无 token 的 local 节点排除)
     candidates = list(
         db.scalars(
             select(Node).where(
                 Node.is_local.is_(False),
                 Node.enabled.is_(True),
-                Node.auth_token_hash.is_not(None),
+                Node.auth_token_hash.like("$2%"),
             )
         ).all()
     )
     for node in candidates:
         if _verify_token(token, node.auth_token_hash or ""):
+            # Defer migration to the heartbeat's existing write transaction.
+            # Authentication itself must remain read-only (poll/control run concurrently).
+            node._verified_token_digest = digest
             # 命中 — last_seen_at 由 update_heartbeat 专责更新(30s 一次)
             # 这里不写 DB 避免与并发请求竞争 SQLite writer lock
             # (poll + heartbeat 同时到达时,authenticate_agent 双重 write 必撞 lock)
@@ -314,10 +331,26 @@ def update_heartbeat(
                 existing = {}
         except json.JSONDecodeError:
             existing = {}
-        existing.update(metadata)
+        # Agent metadata is descriptive only. Private monitor state is server-owned.
+        existing.update({key: value for key, value in metadata.items() if not key.startswith("_")})
         node.metadata_json = json.dumps(existing, ensure_ascii=False)
     db.flush()
     return node
+
+
+def update_metric_receipt(
+    node: Node, *, observed: bool, error: str | None = None, sample_at: datetime | None = None
+) -> None:
+    """Record capability/error receipt without conflating it with liveness."""
+    metadata = node_metadata_dict(node)
+    if observed:
+        metadata["_metrics_seen"] = True
+        metadata["_metrics_sample_at"] = (sample_at or _utcnow()).isoformat()
+    if error:
+        metadata["_metrics_error"] = {"code": error, "at": _utcnow().isoformat()}
+    else:
+        metadata.pop("_metrics_error", None)
+    node.metadata_json = json.dumps(metadata, ensure_ascii=False)
 
 
 # ============================================================
@@ -363,11 +396,16 @@ def node_metadata_dict(node: Node) -> dict[str, Any]:
     return {}
 
 
-def is_node_online(node: Node, threshold_seconds: int = 60) -> bool:
+def is_node_online(node: Node, threshold_seconds: int = 150) -> bool:
     """判定节点是否"在线" — last_seen_at 距今 < threshold_seconds。
 
     本地节点(is_local)永远算在线。
     enabled=False 节点永远算离线。
+
+    阈值 150s = 5 个心跳周期(agent 30s 一跳):跨洋链路(如香港节点→美国面板)
+    单次心跳丢失/延迟很常见,旧值 60s 只容 1 跳,丢 1 个心跳 UI 就闪"离线"误报。
+    150s 容忍连续 4 次丢失,真实掉线后 UI 最迟 2.5 分钟显示离线(通知告警
+    另走 tasks/node_health.py 的 300s+连续 2 次确认,本值只影响界面显示)。
     """
     if not node.enabled:
         return False

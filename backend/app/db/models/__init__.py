@@ -19,6 +19,8 @@ from app.db.models.user import User  # noqa: F401
 from app.db.models.session import UserSession  # noqa: F401
 from app.db.models.script import Script  # noqa: F401
 from app.db.models.node import Node  # noqa: F401
+from app.db.models.node_metric import NodeMetric  # noqa: F401
+from app.db.models.node_alert import NodeAlert, NodeAlertDelivery  # noqa: F401
 from app.db.models.instance import Instance  # noqa: F401
 from app.db.models.run import Run  # noqa: F401
 from app.db.models.notification import (  # noqa: F401
@@ -32,6 +34,9 @@ __all__ = [
     "UserSession",
     "Script",
     "Node",
+    "NodeMetric",
+    "NodeAlert",
+    "NodeAlertDelivery",
     "Instance",
     "Run",
     "NotificationChannel",

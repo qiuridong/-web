@@ -78,6 +78,11 @@ class Run(Base):
     parent_run_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("runs.id"), nullable=True
     )
+    # Durable retry intention on the failed parent; null means no planned retry.
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retry_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    result_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     result_message: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -119,6 +124,16 @@ class Run(Base):
         remote_side="Run.id",
         foreign_keys=[parent_run_id],
     )
+
+    # ===== 展示派生:列表/详情直接带名称,前端不必只显示 #id =====
+    @property
+    def instance_name(self) -> str | None:
+        return self.instance.name if self.instance is not None else None
+
+    @property
+    def script_name(self) -> str | None:
+        instance = self.instance
+        return instance.script.name if instance is not None and instance.script is not None else None
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<Run id={self.id} instance_id={self.instance_id} status={self.status!r}>"

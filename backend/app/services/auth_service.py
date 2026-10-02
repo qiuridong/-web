@@ -19,7 +19,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from loguru import logger
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, false, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import (
@@ -36,6 +36,7 @@ from app.core.security import (
 )
 from app.db.models.session import UserSession
 from app.db.models.user import User
+from app.services import settings_service
 
 # v1 防爆破常量(后续可挪到 settings 表)
 LOCKOUT_THRESHOLD = 5
@@ -75,7 +76,10 @@ def create_admin(
     if not username or not password:
         raise ValidationError("用户名和密码不能为空")
 
-    # 二次检查 — 防 race
+    # SQLite must acquire its writer lock BEFORE reading the initialization
+    # state. A second SELECT alone allows two concurrent first administrators.
+    # A no-row UPDATE also works if this Session already began a transaction.
+    db.execute(update(User).where(false()).values(id=User.id))
     count = db.execute(select(func.count()).select_from(User)).scalar_one()
     if count > 0:
         raise ConflictError(
@@ -136,21 +140,35 @@ def authenticate(
         raise InvalidCredentials("用户名或密码错误")
 
     # 锁定中
-    if user.locked_until is not None and user.locked_until > now:
-        remaining = (user.locked_until - now).total_seconds()
+    locked_until = user.locked_until
+    if locked_until is not None and locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=timezone.utc)
+    if locked_until is not None and locked_until > now:
+        remaining = (locked_until - now).total_seconds()
         raise AccountLocked(
             "账户已被锁定,请稍后再试",
             details={
-                "locked_until": user.locked_until.isoformat(),
+                "locked_until": locked_until.isoformat(),
                 "retry_after_sec": int(remaining),
             },
         )
 
+    # A completed lockout window starts a fresh failure window.
+    if locked_until is not None:
+        user.failed_login_count = 0
+        user.locked_until = None
+
+    threshold = int(settings_service.get(db, "lockout_threshold"))
+    lock_minutes = int(settings_service.get(db, "lockout_minutes"))
     # 校验密码
     if not verify_password(password, user.password_hash):
-        user.failed_login_count = (user.failed_login_count or 0) + 1
-        if user.failed_login_count >= LOCKOUT_THRESHOLD:
-            user.locked_until = now + timedelta(minutes=LOCKOUT_MINUTES)
+        db.flush()
+        db.execute(update(User).where(User.id == user.id).values(
+            failed_login_count=User.failed_login_count + 1,
+        ))
+        db.refresh(user)
+        if user.failed_login_count >= threshold:
+            user.locked_until = now + timedelta(minutes=lock_minutes)
             db.flush()
             logger.warning(
                 "账户锁定 user_id={} username={} fails={} until={}",
@@ -160,10 +178,10 @@ def authenticate(
                 user.locked_until,
             )
             raise AccountLocked(
-                f"登录失败次数过多,已锁定 {LOCKOUT_MINUTES} 分钟",
+                f"登录失败次数过多,已锁定 {lock_minutes} 分钟",
                 details={
                     "locked_until": user.locked_until.isoformat(),
-                    "retry_after_sec": LOCKOUT_MINUTES * 60,
+                    "retry_after_sec": lock_minutes * 60,
                 },
             )
         db.flush()

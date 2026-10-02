@@ -21,7 +21,6 @@ from app.config import get_settings
 from app.core.exceptions import (
     AuthError,
     ConflictError,
-    ValidationError,
 )
 from app.db.models.user import User
 from app.deps import CurrentUser, DBSession, OptionalSessionToken
@@ -33,7 +32,7 @@ from app.schemas.auth import (
     SetupStatusResponse,
     UserResponse,
 )
-from app.services import auth_service
+from app.services import auth_service, settings_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -51,13 +50,13 @@ def _get_client_ip(request: Request) -> str | None:
     return None
 
 
-def _set_session_cookie(response: Response, token: str) -> None:
+def _set_session_cookie(response: Response, token: str, *, ttl_hours: int | None = None) -> None:
     """设置 session cookie(HttpOnly / Secure(prod) / SameSite=Lax)。"""
     settings = get_settings()
     response.set_cookie(
         key=settings.session_cookie_name,
         value=token,
-        max_age=settings.session_ttl_hours_default * 3600,
+        max_age=(ttl_hours if ttl_hours is not None else settings.session_ttl_hours_default) * 3600,
         path="/",
         httponly=True,
         secure=settings.effective_cookie_secure,
@@ -109,7 +108,6 @@ def setup(
 
     服务端会**二次检查**用户表为空,防 race。
     """
-    settings = get_settings()
     ip = _get_client_ip(request)
     user_agent = request.headers.get("user-agent")
 
@@ -127,6 +125,7 @@ def setup(
         # 但 ConflictError 默认是 409,更准确。我们就保留 409,与 zod schema 一致。
         raise
 
+    ttl_hours = int(settings_service.get(db, "session_ttl_hours"))
     # 自动登录:写一条 session
     _, token = auth_service.authenticate(
         db,
@@ -134,14 +133,14 @@ def setup(
         password=payload.password,
         ip=ip,
         user_agent=user_agent,
-        ttl_hours=settings.session_ttl_hours_default,
+        ttl_hours=ttl_hours,
     )
 
     # 提交 — db 在请求结束自动 close,但 setup 这种关键写入需要显式 commit
     db.commit()
     db.refresh(user)
 
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, ttl_hours=ttl_hours)
     logger.info("setup 完成,自动登录 user_id={}", user.id)
     return LoginResponse(user=UserResponse.model_validate(user))
 
@@ -162,22 +161,28 @@ def login(
 
     失败抛 `InvalidCredentials`(401);锁定抛 `AccountLocked`(401)。
     """
-    settings = get_settings()
     ip = _get_client_ip(request)
     user_agent = request.headers.get("user-agent")
 
-    user, token = auth_service.authenticate(
-        db,
-        username=payload.username,
-        password=payload.password,
-        ip=ip,
-        user_agent=user_agent,
-        ttl_hours=settings.session_ttl_hours_default,
-    )
+    ttl_hours = int(settings_service.get(db, "session_ttl_hours"))
+    try:
+        user, token = auth_service.authenticate(
+            db,
+            username=payload.username,
+            password=payload.password,
+            ip=ip,
+            user_agent=user_agent,
+            ttl_hours=ttl_hours,
+        )
+    except AuthError:
+        # Failed attempts are security state, not a failed business transaction.
+        # Commit only here; never auto-commit arbitrary request exceptions.
+        db.commit()
+        raise
     db.commit()
     db.refresh(user)
 
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, ttl_hours=ttl_hours)
     return LoginResponse(user=UserResponse.model_validate(user))
 
 

@@ -21,13 +21,12 @@ from pathlib import Path
 from typing import Annotated, Any
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from fastapi import APIRouter, File, Query, UploadFile, status
+from fastapi import APIRouter, File, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from loguru import logger
-from pydantic import ValidationError as PydanticValidationError
 
 from app.config import get_settings
-from app.core.exceptions import ValidationError
+from app.core.exceptions import AppException, ValidationError
 from app.db.models.setting import Setting
 from app.deps import CurrentUser, DBSession
 from app.schemas.setting import (
@@ -71,6 +70,7 @@ def _row_to_item_dict(
         "is_secret": bool(row.is_secret),
         "updated_at": row.updated_at,
         "updated_by": row.updated_by,
+        "applies": settings_service.SETTING_APPLIES.get(key, "immediate"),
     }
 
 
@@ -112,6 +112,7 @@ def list_settings(
                     is_secret=bool(meta.get("is_secret", False)),
                     updated_at=None,
                     updated_by=None,
+                    applies=settings_service.SETTING_APPLIES.get(key, "immediate"),
                 )
             )
 
@@ -154,55 +155,57 @@ def backup_export(
             details={"database_url": settings.database_url},
         )
 
-    # 1) 一致性快照到临时文件
-    tmp_dir = Path(tempfile.mkdtemp(prefix="checkin-backup-"))
-    snapshot_path = tmp_dir / "db.sqlite3"
-    try:
-        _sqlite_online_backup(db_path, snapshot_path)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("sqlite 在线备份失败 err={}", exc)
-        # 兜底:直接拷文件(可能不一致但总比没有强)
-        snapshot_path.write_bytes(db_path.read_bytes())
-
-    # 2) 构造 meta
-    meta = BackupExportMeta(
-        version="0.1.0",
-        exported_at=now,
-        includes_key=bool(include_key),
-        schema_version=1,
-    )
-
-    # 3) 打 zip
-    buf = io.BytesIO()
-    with ZipFile(buf, "w", compression=ZIP_DEFLATED) as zf:
-        zf.write(snapshot_path, arcname="db.sqlite3")
-        zf.writestr(
-            "meta.json",
-            json.dumps(meta.model_dump(mode="json"), ensure_ascii=False, indent=2),
+    if include_key and not settings.encryption_key_path.is_file():
+        raise ValidationError(
+            "请求包含加密密钥，但密钥文件不存在或不是普通文件；未生成备份",
+            details={"stage": "key"},
         )
-        if include_key:
-            key_path = settings.encryption_key_path
-            if key_path.exists():
-                zf.write(key_path, arcname="encryption.key")
-            else:
-                logger.warning(
-                    "include_key=true 但 key 文件不存在 path={}", key_path
-                )
 
-    # 4) 清理临时
+    # Complete the archive before sending any bytes. A raw DB copy
+    # is not a safe fallback: committed transactions may still live in its WAL.
     try:
-        snapshot_path.unlink(missing_ok=True)
-        tmp_dir.rmdir()
-    except OSError:  # pragma: no cover
-        pass
+        with tempfile.TemporaryDirectory(prefix="checkin-backup-") as tmp_dir:
+            snapshot_path = Path(tmp_dir) / "db.sqlite3"
+            try:
+                _sqlite_online_backup(db_path, snapshot_path)
+            except Exception as exc:  # noqa: BLE001
+                raise AppException(
+                    "数据库一致性快照失败；未生成备份，请稍后重试",
+                    details={"stage": "snapshot"},
+                ) from exc
 
-    buf.seek(0)
+            with io.BytesIO() as buf:
+                with ZipFile(buf, "w", compression=ZIP_DEFLATED) as zf:
+                    zf.write(snapshot_path, arcname="db.sqlite3")
+                    if include_key:
+                        # A missing/unreadable key (including a race after the
+                        # precheck) must fail the whole export, not omit it.
+                        zf.write(settings.encryption_key_path, arcname="encryption.key")
+                    meta = BackupExportMeta(
+                        version="0.1.0",
+                        exported_at=now,
+                        includes_key="encryption.key" in zf.namelist(),
+                        schema_version=1,
+                    )
+                    zf.writestr(
+                        "meta.json",
+                        json.dumps(meta.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                    )
+                archive = buf.getvalue()
+    except AppException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise AppException(
+            "备份文件打包或临时文件清理失败；未生成可下载备份，请检查存储和密钥文件",
+            details={"stage": "archive"},
+        ) from exc
+
     headers = {
         "Content-Disposition": f'attachment; filename="{filename}"',
         "Cache-Control": "no-store",
     }
     return StreamingResponse(
-        iter([buf.getvalue()]),
+        iter([archive]),
         media_type="application/zip",
         headers=headers,
     )
@@ -263,83 +266,21 @@ async def backup_import(
     v1 仍不自动执行 ``os.execv`` 重启 —— 那是高风险操作,
     生产数据无法回滚,留给运维手工确认。设计稿 § 9.3 已说明 v1 trade-off。
     """
-    raw = await file.read()
-    if not raw:
-        raise ValidationError("上传文件为空", details={"filename": file.filename})
+    from starlette.concurrency import run_in_threadpool
+    from app.services.backup_import_service import stage_backup
 
-    try:
-        with ZipFile(io.BytesIO(raw)) as zf:
-            names = set(zf.namelist())
-            if "meta.json" not in names:
-                raise ValidationError(
-                    "zip 中缺少 meta.json,不是合法备份",
-                    details={"namelist": sorted(names)},
-                )
-            if "db.sqlite3" not in names:
-                raise ValidationError(
-                    "zip 中缺少 db.sqlite3,不是合法备份",
-                    details={"namelist": sorted(names)},
-                )
-            meta_raw = zf.read("meta.json").decode("utf-8")
-            db_bytes = zf.read("db.sqlite3")
-            key_bytes = (
-                zf.read("encryption.key")
-                if "encryption.key" in names
-                else None
-            )
-    except ValidationError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise ValidationError(
-            f"无法解析 zip: {exc}",
-            details={"filename": file.filename},
-        ) from exc
-
-    try:
-        meta_dict = json.loads(meta_raw)
-        parsed = BackupExportMeta.model_validate(meta_dict)
-    except (json.JSONDecodeError, PydanticValidationError) as exc:
-        raise ValidationError(
-            f"meta.json 格式不合法: {exc}",
-            details={"filename": file.filename},
-        ) from exc
-
-    # audit High #15:落 staging,让用户可直接 mv 替换;不再"假成功"
-    settings = get_settings()
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    staging_dir = settings.app_data_dir / "backups" / f"staging-{ts}"
-    try:
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        (staging_dir / "db.sqlite3").write_bytes(db_bytes)
-        (staging_dir / "meta.json").write_text(meta_raw, encoding="utf-8")
-        if key_bytes is not None and parsed.includes_key:
-            (staging_dir / "encryption.key").write_bytes(key_bytes)
-    except OSError as exc:
-        logger.exception("写入备份 staging 失败 err={}", exc)
-        raise ValidationError(
-            f"备份 staging 写入失败: {exc}",
-            details={"staging_dir": str(staging_dir)},
-        ) from exc
-
-    logger.info(
-        "收到备份导入(202 Accepted)meta version={} exported_at={} includes_key={} staging={}",
-        parsed.version,
-        parsed.exported_at,
-        parsed.includes_key,
-        staging_dir,
+    parsed, staging_dir = await run_in_threadpool(
+        stage_backup, file.file, get_settings().app_data_dir,
     )
+    logger.info("备份一致性检查完成，仅暂存 staging={}", staging_dir)
     return BackupImportResponse(
         parsed=parsed,
         message=(
-            "[需要手动重启完成恢复] "
-            "v1 不会自动替换 DB / encryption.key,以防生产数据无法回滚。"
-            f"文件已落到 {staging_dir.as_posix()};"
-            "请运维:1) 停服;2) 把 staging 中的 db.sqlite3"
-            "(和可选 encryption.key)mv 到 data/ 覆盖;3) docker compose restart。"
+            "备份已校验并暂存，尚未恢复。请先备份当前数据，停服后核对版本与主密钥，"
+            "再由运维替换数据库并启动；不要直接覆盖运行中的 SQLite/WAL。"
         ),
         staging_dir=str(staging_dir),
     )
-
 
 # ============================================================
 # 单项(必须放在备份端点之后)
@@ -385,9 +326,10 @@ def get_setting(
     response_model=SettingItem,
     summary="更新单项(白名单校验)",
 )
-def update_setting(
+async def update_setting(
     key: str,
     payload: SettingUpdateRequest,
+    request: Request,
     db: DBSession,
     current_user: CurrentUser,
 ) -> SettingItem:
@@ -405,6 +347,11 @@ def update_setting(
     )
     db.commit()
     db.refresh(row)
+    if key in {"timezone", "script_scan_interval_sec", "concurrent_runs_max"}:
+        from app.core.exceptions import SchedulerNotReady
+
+        scheduler = getattr(request.app.state, "scheduler", None)
+        if scheduler is None or not scheduler.started:
+            raise SchedulerNotReady("设置已保存，调度器未就绪，将在下次启动时应用")
+        await scheduler.apply_settings(key)
     return SettingItem.model_validate(_row_to_item_dict(row))
-
-

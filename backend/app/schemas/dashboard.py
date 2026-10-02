@@ -12,9 +12,8 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
-
 from pydantic import BaseModel, ConfigDict, Field
+from app.schemas.common import UTCDateTime
 
 
 # ============================================================
@@ -76,7 +75,7 @@ class DashboardOverview(BaseModel):
         ge=0,
         description="过去 24 小时发送过的通知规则数(按 last_fired_at 统计)",
     )
-    next_run_at: datetime | None = Field(
+    next_run_at: UTCDateTime | None = Field(
         None,
         description="所有 enabled instance 中最早的 next_run_at;无则为 null",
     )
@@ -95,7 +94,7 @@ class UpcomingItem(BaseModel):
     script_slug: str
     script_name: str | None = None
     cron_expr: str | None = None
-    next_run_at: datetime
+    next_run_at: UTCDateTime
 
 
 class RecentFailureItem(BaseModel):
@@ -112,8 +111,8 @@ class RecentFailureItem(BaseModel):
     script_slug: str
     script_name: str | None = None
     status: str
-    started_at: datetime
-    finished_at: datetime | None = None
+    started_at: UTCDateTime
+    finished_at: UTCDateTime | None = None
     duration_ms: int | None = None
     result_message: str | None = None
 
@@ -127,7 +126,7 @@ class TimelineBucket(BaseModel):
     ``ts`` 是桶起点(UTC);bucket=hour 时 ts 取小时整点,bucket=day 时取日 0 点。
     """
 
-    ts: datetime
+    ts: UTCDateTime
     success: int = Field(..., ge=0)
     failure: int = Field(..., ge=0)
     error: int = Field(..., ge=0)

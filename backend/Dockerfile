@@ -14,22 +14,21 @@ ENV PIP_NO_CACHE_DIR=1 \
     UV_LINK_MODE=copy
 
 # 装 uv(比 pip 快 10-100 倍)
-RUN pip install --no-cache-dir uv
+RUN pip install --no-cache-dir uv==0.12.17
 
 WORKDIR /build
 
 # 仅复制依赖描述文件,最大化利用 docker 缓存
 COPY pyproject.toml ./
-# uv.lock 若已生成则一同复制(首次 build 时可不存在)
-COPY uv.lock* ./
+# 锁文件必须存在；镜像构建不得现场重新选择依赖版本
+COPY uv.lock ./
 # pyproject 的 readme 字段引用 README.md,hatchling 解析时需要它存在
 COPY README.md ./
 
 # 把依赖装到 /deps(不要装到默认 site-packages,便于 runtime 阶段干净复制)
-# /bin/sh 不支持 <(...) bash 进程替换,改两步:先生成 lock + 导出 requirements,再 install
-RUN if [ ! -f uv.lock ]; then uv lock; fi && \
-    uv export --no-dev --no-header --format requirements-txt > /tmp/requirements.txt && \
-    uv pip install --system --no-cache --target /deps -r /tmp/requirements.txt
+# 只导出锁定的第三方依赖（builder 尚无 app 源码），按哈希安装
+RUN uv export --frozen --no-dev --no-emit-project --no-header --format requirements-txt > /tmp/requirements.txt && \
+    uv pip install --system --no-cache --require-hashes --target /deps -r /tmp/requirements.txt
 
 # ===== Stage 2: runtime =====
 FROM python:3.12-slim AS runtime

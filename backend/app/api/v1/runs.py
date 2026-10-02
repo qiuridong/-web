@@ -60,11 +60,14 @@ def _run_to_detail(run: Any) -> RunDetail:
     return RunDetail(
         id=run.id,
         instance_id=run.instance_id,
+        instance_name=run.instance_name,
         script_slug=run.script_slug,
+        script_name=run.script_name,
         trigger_type=run.trigger_type,
         trigger_user_id=run.trigger_user_id,
         parent_run_id=run.parent_run_id,
         status=run.status,
+        cancel_requested_at=run.cancel_requested_at,
         exit_code=run.exit_code,
         result_message=run.result_message,
         result_data=result_data,
@@ -92,6 +95,7 @@ def list_runs(
     db: DBSession,
     _user: CurrentUser,
     pagination: Pagination,
+    node_id: Annotated[int | None, Query(ge=1, description="按执行时实际节点筛选")] = None,
     instance_id: Annotated[
         int | None,
         Query(description="按实例筛选"),
@@ -142,6 +146,7 @@ def list_runs(
     page, page_size = pagination
     items, total = run_service.list_runs(
         db,
+        node_id=node_id,
         instance_id=instance_id,
         script_slug=script_slug,
         status=run_status,

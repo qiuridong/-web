@@ -3,8 +3,9 @@
 **audit Critical #1 隔离方案**
 -----------------------------
 这个文件**有意不在 ``app/`` 树下**,启动时不需要 PYTHONPATH 指向 backend/,
-脚本子进程因此**无法 ``import app.core.crypto`` 或任何 ``app.*`` 模块**,
-即便脚本作者尝试也会拿 ``ModuleNotFoundError``。
+脚本的默认 import 路径不包含 ``app.*``，减少意外依赖。
+这不是安全沙箱：同一 OS 用户仍可访问其权限范围内的文件或修改 sys.path。
+仅运行已审查的可信脚本；不可信代码需要独立用户/容器与受限文件挂载。
 
 历史上(MVP-2/3)用 ``python -u -m app.runner.sandbox`` 启动,
 executor 透传 ``PYTHONPATH=backend/``,导致脚本可读 Fernet 主密钥(等价于密钥泄露)。

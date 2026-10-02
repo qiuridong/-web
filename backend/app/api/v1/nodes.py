@@ -15,7 +15,9 @@ MVP-1 远程 agent,设计稿:`进度/设计/远程VPS脚本执行调研.md` § 5
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Response, status
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Query, Response, status
 
 from app.db.models.node import Node
 from app.deps import CurrentUser, DBSession
@@ -28,7 +30,8 @@ from app.schemas.node import (
     NodeTokenResponse,
     NodeUpdate,
 )
-from app.services import node_service
+from app.schemas.node_metric import NodeAlertResponse, NodeMetricSeries, NodeMonitorResponse
+from app.services import node_metric_service, node_service
 
 router = APIRouter(prefix="/nodes", tags=["nodes"])
 
@@ -79,6 +82,71 @@ def list_nodes(
     nodes = node_service.list_nodes(db)
     items = [_node_to_item(n) for n in nodes]
     return NodeListResponse(items=items, total=len(items))
+
+
+# ============================================================
+# 监控(/monitor 页)
+# ============================================================
+# ⚠️ 必须声明在 `GET /{node_id}` **之前**:FastAPI 按注册顺序匹配,且路径参数
+# 校验失败**不会**回落到后面的路由 —— 若顺序颠倒,`/nodes/monitor` 会被当成
+# `node_id="monitor"` 去转 int,直接 422。
+@router.get(
+    "/monitor",
+    response_model=NodeMonitorResponse,
+    summary="所有节点当前资源状态(/monitor 页大盘)",
+)
+def nodes_monitor(
+    db: DBSession,
+    _user: CurrentUser,
+) -> NodeMonitorResponse:
+    """🔒 每个节点的 online + 最近一次资源采样(含派生上下行速率)。
+
+    前端按 ~15s 轮询即可 —— 心跳本身 30s 一次,再快也拿不到新点。
+    """
+    items = node_metric_service.build_monitor_items(db)
+    return NodeMonitorResponse(
+        items=items,
+        total=len(items),
+        server_time=datetime.now(timezone.utc),
+    )
+
+
+@router.get(
+    "/{node_id}/metrics",
+    response_model=NodeMetricSeries,
+    summary="某节点资源历史曲线(按桶聚合)",
+)
+def node_metrics(
+    node_id: int,
+    db: DBSession,
+    _user: CurrentUser,
+    hours: int = Query(default=24, ge=1, le=24, description="回看小时数(保留期 24h)"),
+    buckets: int | None = Query(
+        default=None,
+        ge=12,
+        le=1440,
+        description="聚合桶数;缺省时桶宽不低于 1 分钟(1h→60,6h/24h→288)",
+    ),
+) -> NodeMetricSeries:
+    """🔒 历史曲线。空桶返回 null(前端断线),**不补零** —— 补零会画出假的宕机。"""
+    # 节点不存在时抛 404,而不是返回一条空曲线(空曲线会被误读成"节点很闲")
+    node_service.get_node_by_id(db, node_id)
+    return node_metric_service.build_metric_series(
+        db, node_id, hours=hours, buckets=buckets
+    )
+
+
+@router.get("/{node_id}/alerts", response_model=NodeAlertResponse, summary="节点监控事件与恢复记录")
+def node_alerts(
+    node_id: int,
+    db: DBSession,
+    _user: CurrentUser,
+    limit: int = Query(default=20, ge=1, le=100),
+) -> NodeAlertResponse:
+    from app.services.node_alert_service import list_node_alerts
+
+    node_service.get_node_by_id(db, node_id)
+    return list_node_alerts(db, node_id, limit=limit)
 
 
 # ============================================================

@@ -24,8 +24,7 @@ from fastapi import APIRouter, Query, Request, Response, status
 from loguru import logger
 
 from app.core.crypto import get_cipher
-from app.db.models.user import User
-from app.deps import CurrentUser, DBSession, Pagination, get_scheduler
+from app.deps import CurrentUser, DBSession, Pagination
 from app.schemas.instance import (
     InstanceCreate,
     InstanceDetail,
@@ -53,6 +52,7 @@ def list_instances(
     db: DBSession,
     _user: CurrentUser,
     pagination: Pagination,
+    node_id: Annotated[int | None, Query(ge=1, description="按当前分配节点筛选")] = None,
     script_slug: Annotated[
         str | None,
         Query(description="按 script slug 筛选", max_length=64),
@@ -74,6 +74,7 @@ def list_instances(
     page, page_size = pagination
     items, total = instance_service.list_instances(
         db,
+        node_id=node_id,
         script_slug=script_slug,
         enabled=enabled,
         status=status_filter,

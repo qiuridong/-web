@@ -20,6 +20,7 @@ from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from app.schemas.common import UTCDateTime
 
 
 # ============================================================
@@ -79,6 +80,17 @@ class InstanceCreate(BaseModel):
         description="节点 ID,默认 1 = local(主面板自身);"
         "选远程节点后,该实例的所有 run 都派发到该节点跑",
     )
+    # 接力(2026-08-08)
+    relay_enabled: bool = Field(
+        default=False,
+        description="所在节点掉线/被禁用时,允许接力到备用实例",
+    )
+    relay_target_instance_id: int | None = Field(
+        default=None,
+        ge=1,
+        description="备用实例 ID —— 必须是同一脚本、不同节点的实例;"
+        "接力时它跑自己的配置(自己的 cookie/账密),平时可保持禁用",
+    )
 
     @field_validator("name", "description")
     @classmethod
@@ -116,6 +128,11 @@ class InstanceUpdate(BaseModel):
     config: dict[str, Any] | None = None
     # MVP-1:允许改节点(注意:**只改 DB,不动正在跑的 run**;下次触发才生效)
     node_id: int | None = Field(default=None, ge=1)
+    # 接力(2026-08-08)
+    relay_enabled: bool | None = None
+    #: 备用实例。**显式传 ``null`` 表示清空**(service 层用 ``model_fields_set``
+    #: 区分"没提交"与"提交了 null",所以这里 None 不等于"不改")
+    relay_target_instance_id: int | None = Field(default=None, ge=1)
 
     @field_validator("name", "description")
     @classmethod
@@ -151,6 +168,14 @@ class InstanceRunResponse(BaseModel):
 # ============================================================
 # 列表
 # ============================================================
+class InstanceRecentRun(BaseModel):
+    """列表里的最近执行摘要,供状态条显示(最新在前)。"""
+
+    id: int
+    status: str
+    started_at: UTCDateTime | None = None
+
+
 class InstanceListItem(BaseModel):
     """``GET /instances`` 列表响应单项。"""
 
@@ -164,13 +189,24 @@ class InstanceListItem(BaseModel):
     cron_expr: str | None = None
     timeout_sec: int | None = None
     enabled: bool
-    paused_until: datetime | None = None
+    paused_until: UTCDateTime | None = None
     last_run_id: int | None = None
     last_run_status: str | None = None
-    last_run_at: datetime | None = None
-    next_run_at: datetime | None = None
+    last_run_at: UTCDateTime | None = None
+    next_run_at: UTCDateTime | None = None
     total_runs: int
     total_successes: int
+    # —— 接力(2026-08-08)——
+    relay_enabled: bool = False
+    relay_target_instance_id: int | None = None
+    relay_target_name: str | None = None
+    #: 本实例当前是否作为备用实例在代班(派生字段)
+    relay_active: bool = False
+    relay_active_since: UTCDateTime | None = None
+    relay_source_instance_id: int | None = None
+    relay_source_name: str | None = None
+    #: 最近 12 次执行(最新在前);2026-10 前端重构的状态条
+    recent_runs: list[InstanceRecentRun] = Field(default_factory=list)
 
 
 class InstanceListResponse(BaseModel):
@@ -210,17 +246,27 @@ class InstanceDetail(BaseModel):
     cron_expr: str | None = None
     timeout_sec: int | None = None
     enabled: bool
-    paused_until: datetime | None = None
+    paused_until: UTCDateTime | None = None
     max_retries: int
     retry_interval_sec: int
     last_run_id: int | None = None
     last_run_status: str | None = None
-    last_run_at: datetime | None = None
-    next_run_at: datetime | None = None
+    last_run_at: UTCDateTime | None = None
+    next_run_at: UTCDateTime | None = None
     total_runs: int
     total_successes: int
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+    # —— 接力(2026-08-08)——
+    relay_enabled: bool = False
+    relay_target_instance_id: int | None = None
+    relay_target_name: str | None = None
+    #: 本实例当前是否作为备用实例在代班(派生字段)
+    relay_active: bool = False
+    relay_active_since: UTCDateTime | None = None
+    relay_source_instance_id: int | None = None
+    relay_source_name: str | None = None
 
     # —— 解密 + 脱敏后的字段 ——
     config: dict[str, Any] = Field(

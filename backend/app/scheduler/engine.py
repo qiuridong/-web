@@ -43,7 +43,8 @@ from sqlalchemy import select
 from app.config import get_settings
 from app.db.models.instance import Instance
 from app.db.session import SessionLocal
-from app.scheduler.concurrency import reset_limiter
+from app.scheduler.concurrency import get_limiter, reset_limiter
+from app.services import settings_service
 from app.scheduler.executor import (
     execute_run,
     terminate_active_process,
@@ -74,7 +75,10 @@ _BUILTIN_JOBS = {
     "tasks:resume_paused": "paused_until 到期恢复",
     "tasks:housekeeping": "session 过期 / 杂项清理",
     "tasks:node_health": "节点掉线检测 + 通知",
+    "tasks:relay": "实例接力(节点掉线时备用实例代班 / 恢复后回收)",
     "tasks:cleanup_runs": "执行记录定时清理(按需启用)",
+    "tasks:node_metrics_sample": "本地节点资源指标采样(30s)",
+    "tasks:node_metrics_cleanup": "节点指标保留期清理(24h 外)",
 }
 
 
@@ -126,8 +130,9 @@ class SchedulerService:
         if self._started:
             return
 
-        # 重置并发槽位(后续可读 DB settings.concurrent_runs_max)
-        reset_limiter()
+        with SessionLocal() as db:
+            self._tz = self._make_tz(settings_service.get(db, "timezone"))
+            reset_limiter(int(settings_service.get(db, "concurrent_runs_max")))
 
         self._scheduler = AsyncIOScheduler(
             jobstores={"default": MemoryJobStore()},
@@ -147,6 +152,45 @@ class SchedulerService:
 
         # 全量加载 enabled + 未 paused 的 instance
         await self._load_enabled_instances()
+        self.restore_retries()
+
+    async def apply_settings(self, key: str) -> None:
+        """Apply scheduling settings on its owning event loop, preserving active work."""
+        if not self.started:
+            raise RuntimeError("调度器未就绪，设置已保存，将在启动时生效")
+        with SessionLocal() as db:
+            value = settings_service.get(db, key)
+        if key == "concurrent_runs_max":
+            await get_limiter().resize(int(value))
+        elif key == "timezone":
+            self._tz = self._make_tz(str(value))
+            await self._load_enabled_instances()
+        elif key == "script_scan_interval_sec":
+            self._configure_script_scan(int(value))
+
+    def _configure_script_scan(self, seconds: int) -> None:
+        from app.tasks.scan_scripts import scan_scripts_job
+
+        job_id = "tasks:scan_scripts"
+        if self.scheduler.get_job(job_id) is not None:
+            self.scheduler.remove_job(job_id)
+        if seconds > 0:
+            self.scheduler.add_job(
+                scan_scripts_job, trigger=IntervalTrigger(seconds=seconds),
+                id=job_id, replace_existing=True, misfire_grace_time=120, coalesce=True,
+            )
+
+    def restore_retries(self) -> int:
+        """Rebuild unfinished local retry intentions from durable failed leaf runs."""
+        from app.scheduler.retry_guard import recoverable_retries
+
+        with SessionLocal() as db:
+            plans = recoverable_retries(db)
+        restored = 0
+        for plan in plans:
+            if self.schedule_retry(**plan):
+                restored += 1
+        return restored
 
     async def shutdown(self, wait: bool = True) -> None:
         """优雅停止。"""
@@ -164,15 +208,22 @@ class SchedulerService:
     # 加载 / 注册
     # ============================================================
     async def _load_enabled_instances(self) -> None:
-        """启动时扫描所有 enabled 实例,注册到 scheduler。
+        """启动时扫描所有需要调度的实例,注册到 scheduler。
 
+        - ``enabled=True`` 的实例(用户意图)
+        - **代班中的实例**(``relay_active_since`` 非空)—— 接力功能:平时禁用的
+          备用实例在主节点掉线期间被临时唤醒,面板重启后必须继续代班,否则重启
+          就等于悄悄取消了接力(见 services/relay_service.py)
         - paused_until 还在的:执行 pause + 调度 resume(交给 _maybe_register)
         - 没 cron 的:跳过
         """
         with SessionLocal() as db:
             instances = list(
                 db.scalars(
-                    select(Instance).where(Instance.enabled.is_(True))
+                    select(Instance).where(
+                        Instance.enabled.is_(True)
+                        | Instance.relay_active_since.is_not(None)
+                    )
                 ).all()
             )
         count = 0
@@ -182,8 +233,18 @@ class SchedulerService:
                 count += 1
             except Exception as exc:  # noqa: BLE001
                 logger.error("注册 instance {} 失败: {}", inst.id, exc)
+        # next_run_at is a derived cache, not the scheduling source of truth.
+        # Rebuild it from live jobs after registration (including pause handling),
+        # and clear stale values for disabled/no-cron/invalid-cron instances.
+        # This also repairs pre-UTC caches on restart or a timezone change.
+        with SessionLocal() as db:
+            instance_ids = list(db.scalars(select(Instance.id)).all())
+        for instance_id in instance_ids:
+            self.sync_next_run_at(instance_id)
         logger.info(
-            "已加载 {} / {} 个 enabled instance 到调度器", count, len(instances)
+            "已加载 {} / {} 个可调度 instance 到调度器(含代班中的备用实例)",
+            count,
+            len(instances),
         )
 
     # ============================================================
@@ -192,14 +253,18 @@ class SchedulerService:
     def register(self, instance: Instance) -> None:
         """注册或更新 instance 的 job。
 
-        - instance.enabled = False → unregister
+        - instance 既未 enabled 也不在代班 → unregister
         - 无 cron → unregister
-        - 有 cron + enabled → add/replace
+        - 有 cron + (enabled 或代班中) → add/replace
         - paused_until 到期前 → pause job 并调度一次性 resume
+
+        代班(``relay_active``)是接力功能给禁用备用实例开的临时通行证:
+        主节点掉线期间它按自己的 cron 跑,主节点恢复后 relay 状态被清除,
+        再次 register 就会自动摘除 job(见 services/relay_service.py)。
         """
         if not self._started:
             return
-        if not instance.enabled:
+        if not instance.schedulable:
             self.unregister(instance.id)
             return
         self._register_inner(instance)
@@ -311,6 +376,7 @@ class SchedulerService:
             self.scheduler.remove_job(_resume_job_id(instance_id))
         except Exception:  # noqa: BLE001
             pass
+        self.sync_next_run_at(instance_id)
 
     def trigger_now(
         self,
@@ -439,14 +505,26 @@ class SchedulerService:
         parent_run_id: int,
         next_attempt: int,
         delay_sec: int,
-    ) -> None:
+    ) -> bool:
         """安排一次性 retry job(executor 失败时回调)。"""
         if not self._started:
-            return
+            return False
         run_at = datetime.now(timezone.utc).timestamp() + max(1, int(delay_sec))
         trigger = DateTrigger(
             run_date=datetime.fromtimestamp(run_at, tz=timezone.utc)
         )
+        from app.db.models.run import Run
+        from app.scheduler.retry_guard import retry_obsolete_reason
+
+        with SessionLocal() as db:
+            parent = db.get(Run, parent_run_id)
+            if parent is None or retry_obsolete_reason(db, instance_id, parent_run_id):
+                return False
+            if db.scalar(select(Run.id).where(Run.parent_run_id == parent_run_id).limit(1)):
+                return False
+            parent.retry_at = datetime.fromtimestamp(run_at, tz=timezone.utc)
+            parent.retry_attempt = next_attempt
+            db.commit()
         jid = _retry_job_id(instance_id, parent_run_id, next_attempt)
         self.scheduler.add_job(
             _retry_job_runner,
@@ -462,6 +540,7 @@ class SchedulerService:
             delay_sec,
             next_attempt,
         )
+        return True
 
     # ============================================================
     # 内部
@@ -501,19 +580,17 @@ class SchedulerService:
         from app.tasks.cleanup_runs import run_cleanup_runs_task  # noqa: PLC0415
         from app.tasks.housekeeping import housekeeping_job  # noqa: PLC0415
         from app.tasks.node_health import node_health_job  # noqa: PLC0415
+        from app.tasks.node_metrics import (  # noqa: PLC0415
+            node_metrics_cleanup_job,
+            node_metrics_sample_job,
+        )
+        from app.tasks.relay import relay_job  # noqa: PLC0415
         from app.tasks.resume_paused import resume_paused_job  # noqa: PLC0415
-        from app.tasks.scan_scripts import scan_scripts_job  # noqa: PLC0415
 
         # scan_scripts — 5 分钟一次(script_scan_interval_sec)
-        scan_interval = 300
-        self.scheduler.add_job(
-            scan_scripts_job,
-            trigger=IntervalTrigger(seconds=scan_interval),
-            id="tasks:scan_scripts",
-            replace_existing=True,
-            misfire_grace_time=120,
-            coalesce=True,
-        )
+        with SessionLocal() as db:
+            scan_interval = int(settings_service.get(db, "script_scan_interval_sec"))
+        self._configure_script_scan(scan_interval)
 
         # resume_paused — 每分钟扫一次
         self.scheduler.add_job(
@@ -545,6 +622,19 @@ class SchedulerService:
             coalesce=True,
         )
 
+        # relay — 每分钟评估接力:主节点掉线 → 备用实例代班;恢复 → 回收
+        # 注:relay_job 是 **async**,必须直接传函数引用(不能包 lambda —— lambda
+        # 不是 coroutine function,APScheduler 会丢到线程池里执行而永不 await 返回的
+        # 协程,job 静默失效)。它内部自己取 scheduler 单例,与 _scheduled_job_runner 同款。
+        self.scheduler.add_job(
+            relay_job,
+            trigger=IntervalTrigger(minutes=1),
+            id="tasks:relay",
+            replace_existing=True,
+            misfire_grace_time=60,
+            coalesce=True,
+        )
+
         # cleanup_runs — 每天扫一次,删 retention_days 外旧 run(仅当 runs_autoclean_enabled)
         self.scheduler.add_job(
             run_cleanup_runs_task,
@@ -552,6 +642,29 @@ class SchedulerService:
             id="tasks:cleanup_runs",
             replace_existing=True,
             misfire_grace_time=3600,
+            coalesce=True,
+        )
+
+        # node_metrics:sample 每 30s 采本地节点(远程节点走 agent 心跳上报)
+        # 间隔刻意与 agent 心跳一致 —— 不一致会让同一张图上本地/远程曲线
+        # 平滑度不同,看着像远程节点丢数据。misfire_grace_time 给 15s:
+        # 采样点错过就错过,补采一个"迟到的当前值"没有意义反而扰乱时序。
+        self.scheduler.add_job(
+            node_metrics_sample_job,
+            trigger=IntervalTrigger(seconds=30),
+            id="tasks:node_metrics_sample",
+            replace_existing=True,
+            misfire_grace_time=15,
+            coalesce=True,
+        )
+
+        # node_metrics 清理 — 每小时删保留期(24h)外的采样
+        self.scheduler.add_job(
+            node_metrics_cleanup_job,
+            trigger=IntervalTrigger(hours=1),
+            id="tasks:node_metrics_cleanup",
+            replace_existing=True,
+            misfire_grace_time=600,
             coalesce=True,
         )
 
@@ -616,6 +729,20 @@ async def _retry_job_runner(
             next_attempt,
             exc,
         )
+    finally:
+        # An existing child (even cancelled) must never be dispatched twice.
+        # Keep intent on an infrastructure exception before a child was created.
+        from app.db.models.run import Run
+        from app.scheduler.retry_guard import retry_obsolete_reason
+
+        with SessionLocal() as db:
+            parent = db.get(Run, parent_run_id)
+            if parent is not None:
+                child = db.scalar(select(Run.id).where(Run.parent_run_id == parent_run_id).limit(1))
+                if child is not None or retry_obsolete_reason(db, instance_id, parent_run_id):
+                    parent.retry_at = None
+                    parent.retry_attempt = None
+                    db.commit()
 
 
 def _write_instance_next_run_at(
@@ -633,9 +760,11 @@ def _write_instance_next_run_at(
     - ``next_run = None`` 表示清空字段(典型场景:unregister)
     """
     try:
-        # 归一化 tz(SQLite 存裸 datetime)
-        if next_run is not None and next_run.tzinfo is None:
-            next_run = next_run.replace(tzinfo=timezone.utc)
+        # SQLite drops tzinfo without converting the wall clock. Convert aware
+        # trigger times to UTC first, then store UTC-naive to match DB reads.
+        # Existing naive inputs already follow the application's UTC contract.
+        if next_run is not None and next_run.tzinfo is not None:
+            next_run = next_run.astimezone(timezone.utc).replace(tzinfo=None)
         with SessionLocal() as db:
             inst = db.get(Instance, instance_id)
             if inst is None:

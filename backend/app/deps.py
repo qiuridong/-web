@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import Cookie, Depends, Query, Request
+from fastapi import Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -114,7 +114,7 @@ def get_scheduler(request: Request) -> "SchedulerService":
     from app.core.exceptions import SchedulerNotReady  # noqa: PLC0415
 
     scheduler = getattr(request.app.state, "scheduler", None)
-    if scheduler is None:
+    if scheduler is None or not scheduler.started:
         raise SchedulerNotReady("Scheduler 尚未初始化")
     return scheduler
 

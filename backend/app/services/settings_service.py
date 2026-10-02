@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import threading
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from loguru import logger
 from sqlalchemy import select
@@ -58,7 +60,7 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     "default_timeout_sec": {
         "default": 300,
         "type": "int",
-        "description": "实例未指定 timeout 时的兜底",
+        "description": "实例和脚本 manifest 均未显式指定超时时的兜底；下次执行生效",
         "is_secret": False,
         "validator": lambda v: isinstance(v, int) and 1 <= v <= 86400,
     },
@@ -133,13 +135,17 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
             "background_blur": 0,
             "background_opacity": 0.3,
             "background_blend_mode": "normal",
+            "accent_color": "",
         },
         "type": "dict",
-        "description": "应用外观品牌:站点标题 / 侧栏 logo 文本 / Logo 图(base64) / 背景图(base64) + 模糊/透明度/混合模式",
+        "description": "应用外观品牌:站点标题 / 侧栏 logo 文本 / Logo 图(base64) / 背景图(base64) + 模糊/透明度/混合模式 + 主题色",
         "is_secret": False,
         "validator": lambda v: _validate_appearance(v),
     },
 }
+
+
+_HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 
 
 def _validate_appearance(v: object) -> bool:
@@ -187,6 +193,11 @@ def _validate_appearance(v: object) -> bool:
             "difference", "exclusion", "hue", "saturation", "color", "luminosity",
         }:
             return False
+    # 主题色:空串(未设置)或 #rrggbb;前端据此生成浅/深两套 --primary
+    if "accent_color" in v:
+        accent = v["accent_color"]
+        if not isinstance(accent, str) or (accent and not _HEX_COLOR.fullmatch(accent)):
+            return False
     # 数值字段范围
     if "background_blur" in v:
         bb = v["background_blur"]
@@ -213,6 +224,15 @@ SECRET_KEYS: frozenset[str] = frozenset(
 # ============================================================
 _cache: dict[str, Any] = {}
 _cache_lock = threading.Lock()
+
+# Additive API metadata: persisted settings have an explicit effective boundary.
+SETTING_APPLIES = {
+    "script_scan_on_startup": "restart",
+    "session_ttl_hours": "next_login",
+    "default_timeout_sec": "next_run",
+    "default_max_log_bytes": "next_run",
+    "notify_on_first_failure_only": "next_run",
+}
 
 
 def invalidate_cache(key: str | None = None) -> None:
@@ -248,10 +268,8 @@ def get(db: Session, key: str, default: Any = _SENTINEL) -> Any:
 
     流程:cache → DB → DEFAULT_SETTINGS → default 参数 → 抛 KeyError。
     """
-    cached = _cache_get(key)
-    if cached is not None:
-        return cached
-
+    # Read the caller's transaction. A process-global cache can expose rolled
+    # back values and leak settings between test/database bindings.
     row = db.get(Setting, key)
     if row is not None:
         try:
@@ -259,7 +277,6 @@ def get(db: Session, key: str, default: Any = _SENTINEL) -> Any:
         except json.JSONDecodeError as exc:  # pragma: no cover
             logger.warning("settings value_json 解析失败 key={} err={}", key, exc)
             value = None
-        _cache_set(key, value)
         return value
 
     # 不在 DB,fallback 默认表
@@ -268,7 +285,6 @@ def get(db: Session, key: str, default: Any = _SENTINEL) -> Any:
     if key in DEFAULT_SETTINGS:
         raw = DEFAULT_SETTINGS[key]["default"]
         value = copy.deepcopy(raw) if isinstance(raw, (dict, list)) else raw
-        _cache_set(key, value)
         return value
 
     if default is _SENTINEL:
@@ -328,6 +344,8 @@ def set_value(
         )
 
     meta = DEFAULT_SETTINGS[key]
+    if meta.get("type") == "int" and isinstance(value, bool):
+        raise ValidationError("整数设置不接受布尔值", details={"key": key})
     validator = meta.get("validator")
     if callable(validator) and not validator(value):
         raise ValidationError(
@@ -338,6 +356,12 @@ def set_value(
                 "got_value": value,
             },
         )
+
+    if key == "timezone":
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValidationError("时区必须是有效的 IANA 名称", details={"key": key}) from exc
 
     try:
         value_json = json.dumps(value, ensure_ascii=False, separators=(",", ":"))

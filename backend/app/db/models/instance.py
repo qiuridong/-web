@@ -8,7 +8,9 @@
       max_retries / retry_interval_sec /
       last_run_id (FK runs.id ON DELETE SET NULL, 冗余) /
       last_run_status / last_run_at / next_run_at /
-      total_runs / total_successes / created_at / updated_at
+      total_runs / total_successes / created_at / updated_at /
+      relay_enabled / relay_target_instance_id /
+      relay_active_since / relay_source_instance_id
 索引:ix_instances_script_id, ix_instances_enabled,
       ix_instances_next_run_at, ix_instances_script_enabled (script_id, enabled)
 关系:script → 多对一;runs → 一对多 cascade
@@ -47,6 +49,7 @@ class Instance(Base):
     - `last_run_*` 三个冗余字段在每次 run 结束后由调度器同步,避免列表页 N+1 join
     - 删除 instance 时级联删除其所有 runs
     - `node_id` (MVP-1):指定此实例在哪个节点执行;默认 1 = local(主面板自己)
+    - `relay_*` (2026-08-08 接力/故障转移):见下方 relay 字段块注释
     """
 
     __tablename__ = "instances"
@@ -115,6 +118,50 @@ class Instance(Base):
     total_successes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+
+    # ============================================================
+    # 接力 / 故障转移(2026-08-08)
+    # ------------------------------------------------------------
+    # 场景:同一脚本在 A/B 两台 VPS 各建一个**完全独立**的实例(各自的 cookie /
+    # 账密,因为 JM 这类站点 cookie 与出口 IP 强绑定)。平时只启用 A;A 所在节点
+    # 掉线时,让 B 临时"代班"接着签到,A 的节点恢复后 B 自动回到禁用态。
+    #
+    # 关键设计:**不动 enabled** —— 它是用户的意图表达,改它会破坏实例隔离语义。
+    # 代班用独立一轴 relay_active_since 表示,调度判定改为
+    # ``enabled or relay_active``(见 scheduler/engine.py 与 executor)。
+    #
+    # - relay_enabled            本实例作为**主**:节点不可用时允许接力出去
+    # - relay_target_instance_id 用户显式指定的**备用实例**(必须同脚本、不同节点)
+    # - relay_active_since       非 NULL = 本实例作为**备用**正在代班(起始时刻)
+    # - relay_source_instance_id 代班是替谁(反向指针,用于恢复判定 + UI 展示)
+    # ============================================================
+    relay_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    relay_target_instance_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "instances.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_instances_relay_target",
+        ),
+        nullable=True,
+    )
+    relay_active_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    relay_source_instance_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "instances.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_instances_relay_source",
+        ),
+        nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -141,6 +188,22 @@ class Instance(Base):
         # 与 last_run_id 的 FK 区分:back_populates 用 instance_id 这一路
         foreign_keys="Run.instance_id",
     )
+
+    @property
+    def relay_active(self) -> bool:
+        """本实例当前是否处于"代班"态(作为备用被临时唤醒)。
+
+        派生属性,不落库 —— ``relay_active_since`` 非空即代班中。
+        """
+        return self.relay_active_since is not None
+
+    @property
+    def schedulable(self) -> bool:
+        """调度层是否应该给本实例注册 cron job。
+
+        ``enabled``(用户意图)**或** 代班中(接力临时唤醒)。
+        """
+        return bool(self.enabled) or self.relay_active
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<Instance id={self.id} name={self.name!r} script_id={self.script_id}>"

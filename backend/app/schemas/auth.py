@@ -7,7 +7,7 @@
 - SetupRequest(username, password, display_name?)
 - LoginRequest(username, password)
 - LoginResponse(user: UserResponse)
-- UserResponse(id, username, display_name, is_admin, last_login_at)
+- UserResponse(id, username, display_name, is_admin, last_login_at, created_at)
 - ChangePasswordRequest(old_password, new_password)
 """
 from __future__ import annotations
@@ -100,6 +100,7 @@ class UserResponse(BaseModel):
     display_name: str | None = None
     is_admin: bool = True
     last_login_at: datetime | None = None
+    created_at: datetime | None = None
 
 
 class LoginResponse(BaseModel):
