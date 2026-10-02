@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="大青虫每日签到">
+  <!-- 毛毛虫:三节身体 + 昂起的头 + 两根触角 -->
+  <circle cx="5" cy="16.5" r="2.5" />
+  <circle cx="10" cy="17" r="2.5" />
+  <circle cx="15" cy="15.5" r="2.5" />
+  <circle cx="18" cy="10.5" r="3" />
+  <path d="M16.5 7.9 15.5 5.5" />
+  <path d="M19.8 7.8 21 5.5" />
+</svg>
