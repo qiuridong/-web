@@ -14,9 +14,10 @@ type: index
 
 1. **分支**：在 `feat/script-hub` 上工作；`main` 停在 2026-06-03 的 `0b95686`。2026-10-03 已把此前积压的未提交工作
    按主题整合成提交；整合前的完整工作区快照在本地分支 `backup/wip-before-redesign-20261003`（未推送）。
-2. **生产 ≠ 本地**：生产仍是 2026-09-10 发布的 SIGNAL 版（两库 `0007_node_alerts`）。本地已完成但**未部署**：
-   安全审计修复（`0008_run_receipts`、Agent 1.4.0）、动漫共和国公测版 v1.3.1、Aurora 前端与 `0009_script_icon`。
-   发布需用户明确同意，顺序见「下次发布」。
+2. **生产**：2026-10-03 已上线 Aurora 前端与安全修复后端（提交 `9636842`，两库 `0009_script_icon`），见
+   [上线记录](变更/2026-10-03-Aurora与安全修复上线.md)。**仍未部署**：Agent 1.4.0（节点仍 1.3.0，兼容）、动漫共和国 v1.3.1、
+   货架安全修复，需用户同意，见「后续发布」。
+   **当前最大问题**：英国机 45.146.4.161 自约 09-21 不可达，动漫共和国与 JM 出口都依赖它（见「未决项」）。
 3. **先读**：[决策.md](决策.md) → [设计/后端架构.md](设计/后端架构.md) §3–5（插件接口、调度、安全）→
    [设计/2026-10-03-Aurora前端重构.md](设计/2026-10-03-Aurora前端重构.md)（视觉与组件约定）+
    [设计/2026-09-09-SIGNAL前端重构.md](设计/2026-09-09-SIGNAL前端重构.md)（视觉已被取代，**数据真实性约束仍有效**）。
@@ -33,14 +34,14 @@ type: index
 
 ## 当前状态 · 2026-10-03
 
-### 生产（2026-09-10 起未变）
+### 生产（2026-10-03 15:16 起）
 
 | 项 | 状态 |
 |---|---|
 | 主站 | `https://jb.aijiaxia.cc` → `179.253.254.111`（LAX，Ubuntu 26.04，2C/2G） |
 | 演示站 | `https://test.179.253.254.111.sslip.io`（`test / 123456`，拟造数据，写操作 403；与主站共用镜像和前端，库独立） |
-| 版本 | 前端入口 `index-HiVtK5P-.js`；后端镜像 `signin-panel-backend:signal-20260910-utc`；两库 `0007_node_alerts` |
-| 节点 | `local`(1) 主面板容器；`lax-as3-pocket`(2) 同机 Agent 1.3.0；`uk-9950x-android`(4) 英国 Agent 1.3.0（动漫共和国 Emulator 宿主）；`vps-jm-186`(3) 已禁用 |
+| 版本 | 前端入口 `index-BJcAh8kx.js`；后端镜像 `signin-panel-backend:aurora-20261003`（回滚镜像 `rollback-aurora-20261003`）；两库 `0009_script_icon` |
+| 节点 | `local`(1) 主面板容器；`lax-as3-pocket`(2) 同机 Agent 1.3.0；`uk-9950x-android`(4) 英国 Agent 1.3.0，**09-21 起离线**；`vps-jm-186`(3) 已禁用 |
 | 备份 | `signin-panel-backup.timer` 每日 18:30 UTC，SQLite online backup + integrity_check，保留 14 天 |
 
 ### 脚本
@@ -50,29 +51,37 @@ type: index
 | coklw | 1.1.0 | 1.1.0 | Cookie 为主，账密兜底 |
 | ptfans | 1.0.0 | 1.0.0 | NexusPHP |
 | cyanbug（大青虫） | 1.0.0 | 1.0.0 | NexusPHP，2026-10-03 才补进 Git |
-| jmcomic | 1.7.4 | 1.7.4 | Chrome 必须在 LAX、出口走英国隧道 `socks5://127.0.0.1:41080`；**别连续重试**（会烧 CF 信任分） |
-| dmgongheguo（动漫共和国） | 1.2.13 | **1.3.1** | 本地版默认公测包 1.0.8 (109) + 本地滑块求解；真实滑块/登录/签到**未验收**，默认雷电实例被 App 安全防护拦截 |
+| jmcomic | 1.7.4 | 1.7.4 | Chrome 必须在 LAX、出口走英国隧道 `socks5://127.0.0.1:41080`；**别连续重试**（会烧 CF 信任分）。隧道 09-24 起停用，**每晚失败** |
+| dmgongheguo（动漫共和国） | 1.2.13 | **1.3.1** | 生产依赖英国节点，09-22 起任务停在 pending。本地版默认公测包 1.0.8 (109) + 本地滑块求解，真实滑块/登录/签到**未验收** |
+
+### 2026-10-03 已上线
+
+| 主题 | 要点 | 档案 |
+|---|---|---|
+| Aurora 前端重构 | 全站重做（明亮/深色、可选主题色、手机底部标签栏、脚本彩色图标）；后端补展示字段与 `0009_script_icon`；QA 中修复 1 小时监控曲线不显示、通知渠道地址不显示等真实缺陷 | [重构](变更/2026-10-03-Aurora前端重构与进度整合.md) · [上线](变更/2026-10-03-Aurora与安全修复上线.md) |
+| 安全审计修复（后端部分） | 执行回执幂等/取消确认（`0008_run_receipts`）、请求体限制、备份校验、依赖按 `uv.lock` 构建 | [2026-09-22](变更/2026-09-22-安全审计修复与执行回执加固.md) |
 
 ### 本地已完成、未发布
 
 | 主题 | 要点 | 档案 |
 |---|---|---|
-| Aurora 前端重构 | 全站重做（明亮/深色、可选主题色、手机底部标签栏、脚本彩色图标）；后端补展示字段与 `0009_script_icon`；QA 中修复 1 小时监控曲线不显示、通知渠道地址不显示等真实缺陷 | [2026-10-03](变更/2026-10-03-Aurora前端重构与进度整合.md) |
-| 安全审计修复 | 执行回执幂等/取消确认（`0008_run_receipts`）、Agent 1.4.0 持久回执与进程树保护、货架鉴权与公开文件边界、备份校验、依赖与 `uv.lock` | [2026-09-22](变更/2026-09-22-安全审计修复与执行回执加固.md) |
+| Agent 1.4.0 | 持久回执、取消确认、进程树保护；脚本环境改为白名单，**未在真实节点运行过** | [2026-09-22](变更/2026-09-22-安全审计修复与执行回执加固.md) |
+| 货架安全修复 | 鉴权、公开文件边界、依赖（货架站本身仍不可用） | 同上 |
 | 动漫共和国公测版 | v1.3.0→1.3.1：公测包语义路径、双帧滑块求解、连续拖动反馈；旧算术 OCR 保留为回退 | [适配](变更/2026-09-22-动漫共和国公测版本地适配.md) · [滑块](变更/2026-09-22-动漫共和国公测版滑块本地求解.md) · [启动保护](变更/2026-09-23-动漫共和国默认雷电公测版安装与启动保护.md) |
 | Colab 验证 | 云端无 KVM，软件模拟 601 s 未启动 Android，不接入生产；官网包已到 1.0.11 (112) | [2026-09-26](变更/2026-09-26-Colab算力与动漫共和国运行验证.md) |
 
-最近一次本地验证（2026-10-03）：后端 `509 passed, 31 skipped`；前端 vitest 16 文件 147 项、`tsc`、`eslint --max-warnings 0`、`pnpm build` 全部通过。
+最近一次验证（2026-10-03）：后端在与 `uv.lock` 一致的环境（`.tmp/audit-venv`）中 `509 passed, 31 skipped`；前端 vitest 16 文件 147 项、`tsc`、`pnpm lint`、`pnpm build` 全部通过。
+注意 `backend/.venv` 与锁文件不一致（cryptography 45 等），验证发布请用 `.tmp/audit-venv` 或按锁文件重建。
 
-## 下次发布（需用户同意）
+## 后续发布（需用户同意）
 
-1. 只读预检：确认没有 pending/running run、近 15 分钟无到期任务；Agent 当前任务自然结束。
-2. 主库与演示库分别 online backup + integrity_check；同时备份主密钥、脚本与当前 `frontend/dist/index.html`。
-3. 两库都执行 `alembic upgrade head`（`0007 → 0008_run_receipts → 0009_script_icon`）；**主站与演示站后端都要重建**（共用前端，漏一个就会调到不存在的 API），`/ready` 200 后继续。
-4. 前端按「原地替换」发布（见下）；`dist/agent-dl/` 不能丢。
-5. `deploy/publish-agent-dl.sh` 发布 Agent 1.4.0，再逐台滚动升级（新 Agent 会拒绝不支持幂等回执的旧主站，所以必须先发后端）。
-6. 回滚注意：不能只回旧镜像不管迁移；`0008` 降级会恢复 bcrypt verifier，详见安全审计档案「发布顺序与回滚」。
-7. 动漫共和国 v1.3.1 是否随本次发布由用户单独决定（生产 1.2.13 仍在用正式版 App）。
+面板发布的完整做法见 [2026-10-03 上线记录](变更/2026-10-03-Aurora与安全修复上线.md)（预检 → 备份 → 副本演练 → 等任务结束 → 停机迁移 → 换镜像 → 前端原地替换 → 公网核验）。
+
+1. **Agent 1.4.0**：`deploy/publish-agent-dl.sh` 发布下载文件后，先只升级 LAX 节点并避开 01:00 的 JM；观察一次真实执行与取消回执，再升级其它节点。
+   新 Agent 会拒绝不支持幂等回执的旧主站（主站已满足）。
+2. **动漫共和国 v1.3.1**：需先完成真实滑块/登录/签到验收；生产 1.2.13 仍按正式版 App 工作（前提是英国节点恢复）。
+3. **回滚**：`bash /opt/signin-panel/backups/pre-aurora-20261003/rollback.sh`；只回前端则把备份里的 `dist-index.html` 原地覆盖回去。
+   不能只回旧镜像不管迁移；`0008` 降级会恢复 bcrypt verifier，降级路径已在副本上演练。
 
 ## 生产运维速查
 
@@ -80,7 +89,10 @@ type: index
 - 部署目录 `/opt/signin-panel`（**不是 git 仓库**，只能传文件）；`docker compose -f docker-compose.install.yml`：`signin-panel-caddy`（80/443，自动证书，serve `frontend/dist`）+ `signin-panel-backend`；演示站另有 `signin-panel-backend-demo`。
 - **前端原地替换**（Caddy 以目录 bind mount 挂 `dist`，改名交换不生效）：① 新 hash 资源 `cp` 进 `dist/assets/` ② 校验新 `index.html` 引用的资源都已落盘 ③ 最后 `mv` 临时文件覆盖 `dist/index.html`。旧资源不删，回滚只还原 `index.html`。
 - `/agent-dl/*` 由 `dist/agent-dl/` 提供；改 `agent/` 后只用 `deploy/publish-agent-dl.sh <源目录>` 发布（含公网 md5 自检）。
-- 后端改动：`docker compose -f docker-compose.install.yml build backend && up -d`，同时重建演示后端，迁移两库各跑一次。
+- 后端：两个后端同属一个 compose 项目，命令必须带两份文件：`docker compose -f docker-compose.install.yml -f deploy/docker-compose.demo.yml ...`。
+  镜像在服务器上 `docker build`（按 `uv.lock` 带哈希安装），迁移两库各跑一次，主站与演示站一起重建。
+- 送码：`git -c core.autocrlf=false -c core.eol=lf archive HEAD -- backend`（本机 autocrlf=true 会让 `core.eol=lf` 失效），到服务器后 `sha256sum -c` 并 `grep -rlI $''` 确认无 CRLF。
+- 服务器 `Caddyfile` 2026-09-26 有本机修改，发布时不要用仓库版本覆盖。
 - 同机 Agent：`/opt/signin-agent` + `signin-agent.service`；配置 `/etc/signin-agent/config.yaml`。JM 出口隧道 `jm-proxy.service`（`ssh -N -D 127.0.0.1:41080`，**只能绑 127.0.0.1**）。
 - curl 调面板非 GET 接口必须带 `X-Requested-With: fetch`（CSRF）。
 - 已弃用：`154.9.238.144`（旧主面板 + 货架，已不可达），`hub.aijiaxia.cc` 仍指向它 → 货架站当前不可用。
@@ -133,7 +145,8 @@ type: index
 
 | 项 | 说明 |
 |---|---|
-| 本地成果待发布 | 安全修复 + Aurora + 动漫共和国 1.3.1 均未部署，按「下次发布」执行，需用户同意 |
+| **英国机不可达** | 45.146.4.161 自约 09-21 起 22 端口不通：动漫共和国节点离线（实例 5 自 09-22 起 12 个任务 pending）；JM 出口隧道 `jm-proxy` 失败 13569 次后 09-24 被停用，JM 每晚卡 CF 失败。需到 VPS 商家后台确认机器状态 |
+| 待发布 | Agent 1.4.0、动漫共和国 1.3.1、货架安全修复，见「后续发布」 |
 | 动漫共和国公测版 | 默认雷电实例 0 启动即被 App 安全防护（Root + Hook，`0x14`）退出；真实滑块、登录、签到、跨日均未验收；官网已到 1.0.11 (112)，本地合同仍为 1.0.8 (109) |
 | 安全审计遗留 | 历史 token 仍在 Git 历史中、撤销状态未核实；不可信脚本的 OS 级隔离/降权未实施（Agent 默认 root） |
 | JM 出口 | 完全依赖英国 9950x 单点；源站 504/502/503 错误页仍可能被误判为「终态封锁页」 |
@@ -146,6 +159,7 @@ type: index
 
 **2026-10**
 
+- 2026-10-03 · [Aurora与安全修复上线](变更/2026-10-03-Aurora与安全修复上线.md)
 - 2026-10-03 · [Aurora前端重构与进度整合](变更/2026-10-03-Aurora前端重构与进度整合.md)
 
 **2026-09**
