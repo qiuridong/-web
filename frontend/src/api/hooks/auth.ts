@@ -21,7 +21,9 @@
  *  - 401/403 由 client.ts middleware dispatchEvent('app:unauthorized'),
  *    AppLayout 监听后跳 /login,本文件不做副作用。
  *  - useCurrentUser:`retry: false`(未登录不要重试 3 次)。
- *  - useLogin / useSetup:成功后 invalidate ['auth'] 让 setup-status / me 立刻刷新。
+ *  - useLogin / useSetup:成功后把响应里的用户直接写入 ['auth','me'],再刷新 setup-status。
+ *    不能只 invalidate:会话过期时 me 缓存同时保留旧数据与 401 错误,失效标记不清除错误,
+ *    AppLayout 首帧会据此把刚登录的用户弹回 /login(2026-10-06 修复,见 pages/auth/login-session.test.tsx)。
  */
 import {
   useMutation,
@@ -152,7 +154,8 @@ export function useCurrentUser(
  * useLogin — POST /auth/login
  *
  * 成功后:
- *   - invalidate ['auth'](让 setup-status / me 立刻刷新)
+ *   - 用响应里的 user 覆盖 ['auth','me'](清掉过期会话残留的 401,AppLayout 才不会弹回登录页)
+ *   - invalidate setup-status
  *   - 不在此 hook 内跳路由,调用方(Login.tsx)决定去 /dashboard
  */
 export function useLogin() {
@@ -172,8 +175,9 @@ export function useLogin() {
       }
       return data as LoginResponse;
     },
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: authKeys.all });
+    onSuccess: async (data) => {
+      qc.setQueryData(authKeys.me(), data.user);
+      await qc.invalidateQueries({ queryKey: authKeys.setupStatus() });
     },
   });
 }
@@ -181,7 +185,7 @@ export function useLogin() {
 /**
  * useSetup — POST /auth/setup
  *
- * 后端契约:成功后自动登录(返回 user)。
+ * 后端契约:成功后自动登录(返回 user);缓存处理同 useLogin。
  */
 export function useSetup() {
   const qc = useQueryClient();
@@ -200,8 +204,9 @@ export function useSetup() {
       }
       return data as LoginResponse;
     },
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: authKeys.all });
+    onSuccess: async (data) => {
+      qc.setQueryData(authKeys.me(), data.user);
+      await qc.invalidateQueries({ queryKey: authKeys.setupStatus() });
     },
   });
 }
