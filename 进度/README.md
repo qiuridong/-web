@@ -40,7 +40,8 @@ type: index
 |---|---|
 | 主站 | `https://jb.aijiaxia.cc` → `179.253.254.111`（LAX，Ubuntu 26.04，2C/2G） |
 | 演示站 | `https://test.179.253.254.111.sslip.io`（`test / 123456`，拟造数据，写操作 403；与主站共用镜像和前端，库独立） |
-| 版本 | 前端入口 `index-BJcAh8kx.js`；后端镜像 `signin-panel-backend:aurora-20261003`（回滚镜像 `rollback-aurora-20261003`）；两库 `0009_script_icon` |
+| 版本 | 前端入口 `index-BISsQqQc.js`（2026-10-06 登录跳转修复，上一版 `index-BJcAh8kx.js` 仍在盘上可回滚）；后端镜像 `signin-panel-backend:aurora-20261003`（回滚镜像 `rollback-aurora-20261003`）；两库 `0009_script_icon` |
+| 管理员 | 主站唯一管理员用户名 2026-10-06 起为 `admin2`（原 `admin`，密码未变） |
 | 节点 | `local`(1) 主面板容器；`lax-as3-pocket`(2) 同机 Agent 1.3.0；`uk-9950x-android`(4) 英国 Agent 1.3.0，**09-21 起离线**；`vps-jm-186`(3) 已禁用 |
 | 备份 | `signin-panel-backup.timer` 每日 18:30 UTC，SQLite online backup + integrity_check，保留 14 天 |
 
@@ -53,6 +54,13 @@ type: index
 | cyanbug（大青虫） | 1.0.0 | 1.0.0 | NexusPHP，2026-10-03 才补进 Git |
 | jmcomic | 1.7.4 | 1.7.4 | Chrome 必须在 LAX、出口走英国隧道 `socks5://127.0.0.1:41080`；**别连续重试**（会烧 CF 信任分）。隧道 09-24 起停用，**每晚失败** |
 | dmgongheguo（动漫共和国） | 1.2.13 | **1.3.1** | 生产依赖英国节点，09-22 起任务停在 pending。本地版默认公测包 1.0.8 (109) + 本地滑块求解，真实滑块/登录/签到**未验收** |
+
+### 2026-10-06 已上线
+
+| 主题 | 要点 | 档案 |
+|---|---|---|
+| 登录后不跳转修复 | 标签页内会话过期后重新登录会被旧的 401 缓存弹回登录页；`useLogin`/`useSetup` 改为用登录响应直接写入 `['auth','me']`。只发前端（主站与演示站共用） | [2026-10-06](变更/2026-10-06-登录后不跳转修复与管理员改名.md) |
+| 管理员改名 | 主站 `admin` → `admin2`，改前在线备份，密码与会话不变 | 同上 |
 
 ### 2026-10-03 已上线
 
@@ -71,6 +79,7 @@ type: index
 | Colab 验证 | 云端无 KVM，软件模拟 601 s 未启动 Android，不接入生产；官网包已到 1.0.11 (112) | [2026-09-26](变更/2026-09-26-Colab算力与动漫共和国运行验证.md) |
 
 最近一次验证（2026-10-03）：后端在与 `uv.lock` 一致的环境（`.tmp/audit-venv`）中 `509 passed, 31 skipped`；前端 vitest 16 文件 147 项、`tsc`、`pnpm lint`、`pnpm build` 全部通过。
+2026-10-06 只改前端：vitest 17 文件 149 项、`tsc`、`pnpm lint`、`pnpm build` 通过（后端未改动，未重跑）。
 注意 `backend/.venv` 与锁文件不一致（cryptography 45 等），验证发布请用 `.tmp/audit-venv` 或按锁文件重建。
 
 ## 后续发布（需用户同意）
@@ -159,6 +168,7 @@ type: index
 
 **2026-10**
 
+- 2026-10-06 · [登录后不跳转修复与管理员改名](变更/2026-10-06-登录后不跳转修复与管理员改名.md)
 - 2026-10-03 · [Aurora与安全修复上线](变更/2026-10-03-Aurora与安全修复上线.md)
 - 2026-10-03 · [Aurora前端重构与进度整合](变更/2026-10-03-Aurora前端重构与进度整合.md)
 
