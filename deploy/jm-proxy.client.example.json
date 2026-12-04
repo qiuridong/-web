@@ -1,0 +1,31 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "socks",
+      "tag": "jm-socks",
+      "listen": "127.0.0.1",
+      "listen_port": 41080
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "jm-de-nosla",
+      "server": "169.40.117.155",
+      "server_port": 53778,
+      "password": "REPLACE_WITH_PRIVATE_NODE_PASSWORD",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.bing.com",
+        "insecure": true
+      }
+    }
+  ],
+  "route": {
+    "final": "jm-de-nosla"
+  }
+}

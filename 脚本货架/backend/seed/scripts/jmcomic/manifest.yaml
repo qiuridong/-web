@@ -1,7 +1,7 @@
 slug: jmcomic
 name: 禁漫天堂(JMComic)每日签到
 description: |
-  https://18comic.vip 每日签到 — **全程真浏览器(账密登录 + 真实点击签到)**(v1.7.4,新发 clearance 立即带它进首页)。
+  https://18comic.vip 每日签到 — **全程真浏览器(Pure CDP 双引擎 + 持久化会话 + 账密兜底)**(v1.9.0,sb_cdp 零 ChromeDriver 过 CF + 登录竞态根治 + Profile 复用 + 多出口防烧分)。
 
   ## 工作原理(v1.6.1)
   1. Xvfb 虚拟屏 + Chrome UC 导航首页过 Cloudflare Turnstile(无头服务器靠 Xvfb;过 CF 用 uc_gui_click_captcha)
@@ -78,10 +78,22 @@ description: |
   ## 与 host 原脚本协同
   - **强烈建议停掉 host crontab 上的旧 JMComic 脚本**,避免双调用消耗 IP 信任分
 
-version: 1.7.4
+  ## v1.8.0 弹窗拦截崩溃根治 + 代理预检 + 精准诊断
+  - 启动 `Driver` 显式加 `--disable-popup-blocking`,且仅首次进站用 `uc_open_with_reconnect`;拿到 clearance 敲门、登录后跳 `/user/`、签到复检全部走原生同标签 `driver.default_get()`,根治 Chrome 158 + SeleniumBase 4.59.1 二次导航 `window.open` 被拦导致 `driver.close()` 杀死 Chrome 的问题。
+  - 捕获 `ConnectionRefused`/`MaxRetryError`/`InvalidSessionId` 立即抛 `JmBrowserCrashed`,不再对着已死驱动空转点击并误报 CF 拦截。
+  - 启动前 5 秒快检代理上游到 `18comic.vip:443` 建链能力;识别 `chrome-error://` / `ERR_SOCKS_*` / `ERR_PROXY_*` 错误页,不再误报「✓ CF 通过」。
+  - 区分源站 502/503/504/52x 错误页与 CF 封锁;主代理已通过 CF 后的后续异常不再无意义回退去消耗直连 IP 的 CF 信任分。
+
+  ## v1.9.0 Pure CDP 双引擎 + 登录稳态根治 + 持久化 Profile + 多出口防烧分
+  - **Pure CDP Mode (`sb_cdp`) 主引擎 + UC 自动降级**：彻底去除 ChromeDriver，零 `cdc_` / `Runtime.enable` 泄漏，内置 `solve_captcha()` 穿 shadow-DOM 精准定位 Turnstile，老节点自动无缝降级为 UC Mode。
+  - **根治偶发 `JmLoginFailed`**：点登录改为最多 20s 轮询登录 Cookie（`remember`/`remember_id`/`yuo1` 或 `AVS` 变更）与 `data-dailyid`，不再盲睡 5s 掐断在途请求；区分明确账密错误与登录未生效竞态（先在已过 CF 的同会话内重登一次，不重过 CF）。
+  - **持久化 Chrome Profile**：复用浏览器历史信誉与 180 天 `remember` 登录态（有效时直接跳过登录去签到），启动自动清锁与限缓存体积，退出前刷盘 SQLite Cookies。
+  - **CF 边界与防烧分熔断**：挑战页体积守卫 `30KB → 80KB` 并补繁体/德语 title；转圈验证时额外静默 6s；`proxy` 支持逗号分隔多备用出口，默认不盲目回退高风控机房直连（`fallback_direct=false`），0-clearance / 封锁自动熔断保护 IP 信任分。
+
+version: 1.9.0
 # ⚠️ author 有 64 字符上限(Manifest 模型校验),别把版本履历堆到这里 —— 超限会导致
 # 面板扫描时 manifest 校验失败、进而把脚本判为「磁盘缺失」并禁用。履历写 README/脚本头。
-author: yunkelai (8-19 v1.7.4:新发 clearance 立即导航)
+author: "yunkelai (v1.9.0: Pure CDP+登录稳态+Profile+防烧分)"
 homepage: https://18comic.vip
 
 default_cron: "0 1 * * *"      # UTC 01:00 = 北京 09:00 + random_delay 0~3600s = 09:00-10:00 窗口
@@ -116,15 +128,58 @@ fields:
     placeholder: ""
 
   - key: proxy
-    label: 出口代理(可选,绕 IP 风控)
+    label: 出口代理(可选,支持逗号分隔多备用出口)
     type: string
     required: false
     description: |
-      形如 `socks5://host:port`(或 `http://host:port`)。**非空则真浏览器(过 CF + 登录 + 签到)全程走此代理出口**,
-      让 JM/Cloudflare 看到的是代理 IP 而非本节点 IP。用于本节点 IP 被 CF 风控时换一个干净出口。
-      ⚠️ Chrome 命令行不支持 SOCKS5 认证,只能用**无认证**的 socks5/http 代理(带认证的代理这里用不了)。
-      建议优先住宅 IP 代理(机房 IP 同样易被 CF 拦)。留空 = 直连本节点 IP。
-    placeholder: "socks5://121.169.46.116:1090"
+      形如 `socks5://127.0.0.1:41080`(或 `http://host:port`),v1.9.0 支持用逗号分隔配置多个备用出口(按顺序预检与切换)。
+      **非空则真浏览器(过 CF + 登录 + 签到)全程走代理出口**,让 JM/Cloudflare 看到的是代理 IP 而非本节点 IP。
+      ⚠️ Chrome 命令行不支持 SOCKS5 认证,只能用**无认证**的 socks5/http 代理。留空 = 直连本节点 IP。
+    placeholder: "socks5://127.0.0.1:41080"
+
+  - key: browser_engine
+    label: 浏览器过盾引擎
+    type: select
+    default: "auto"
+    required: false
+    options:
+      - value: "auto"
+        label: "自动(优先 Pure CDP,不可用时降级 UC)"
+      - value: "cdp"
+        label: "仅 Pure CDP Mode (sb_cdp,无 ChromeDriver)"
+      - value: "uc"
+        label: "仅传统 UC Mode (Driver uc=True)"
+    description: |
+      默认 `auto`:优先使用 SeleniumBase Pure CDP Mode(`sb_cdp`,零 ChromeDriver / 零 Runtime.enable 泄漏,过 CF 更稳);
+      若老节点未升级 SeleniumBase 或启动异常,自动无缝降级为传统 UC Mode。
+
+  - key: persist_profile
+    label: 持久化 Chrome Profile(复用 180 天登录态)
+    type: boolean
+    default: true
+    required: false
+    description: |
+      开启后将浏览器 Profile 持久化在实例 `data_dir/chrome_profile`(保留浏览器信誉缓存与 180 天 remember 登录 Cookie,
+      会话有效时直接免登录签到,失效自动回退账密登录;自动清理残留锁文件与超限缓存)。
+
+  - key: fallback_direct
+    label: 代理失败时回退本机直连
+    type: boolean
+    default: false
+    required: false
+    description: |
+      仅当配置了 `proxy` 时生效。默认关闭(`false`):代理不可达或过盾失败时**不**盲目用机房本机 IP 硬撞 CF,
+      避免消耗本机 IP 信任分;若本机 IP 本身也可过 CF,可手动开启作为最后兜底。
+
+  - key: browser_timezone
+    label: 浏览器伪装时区(可选,对齐代理地区)
+    type: string
+    required: false
+    default: ""
+    description: |
+      留空沿用节点默认时区;若代理出口在德国/日本等海外地区,建议填对应 IANA 时区(如 `Europe/Berlin`、`Asia/Tokyo`),
+      与出口 IP 地理信息保持一致以降低 Cloudflare 额外质询概率。
+    placeholder: "Europe/Berlin"
 
   - key: random_delay_sec
     label: 随机延迟(秒)

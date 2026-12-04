@@ -584,6 +584,420 @@ def test_detect_pkg_mgr_picks_first_available(monkeypatch):
     assert jm._detect_pkg_mgr() is None
 
 
+# ---- v1.8.0: 防 Chrome 158 弹窗杀进程 + 崩溃快止 + 代理错误页 + 源站 5xx + 信任分保护 ----
+
+def test_safe_navigate_uses_default_get_for_in_site_navigation():
+    """站内导航(use_reconnect=False)必须优先同标签 default_get,不触发 uc_open_with_reconnect。"""
+    jm = load_jm_module()
+    calls: list[tuple[str, str]] = []
+
+    class RealLikeDriver:
+        def default_get(self, url):
+            calls.append(("default_get", url))
+
+        def uc_open_with_reconnect(self, url, reconnect_time=3):
+            calls.append(("uc_open_with_reconnect", url))
+
+    d = RealLikeDriver()
+    jm._safe_navigate(d, jm.HOME_URL, logging.getLogger("t"), use_reconnect=True, reconnect_time=4)
+    jm._safe_navigate(d, jm.USER_URL, logging.getLogger("t"), use_reconnect=False, reconnect_time=3)
+    assert calls == [
+        ("uc_open_with_reconnect", jm.HOME_URL),
+        ("default_get", jm.USER_URL),
+    ]
+
+
+def test_browser_error_page_is_not_passed_and_raises_proxy_error():
+    """run 521/525 教训:代理失败渲染的 185KB Chrome 错误页绝不能判成 ✓ CF 通过。"""
+    import pytest
+    jm = load_jm_module()
+    err_html = '<html class="neterror"><body id="main-frame-error"><div class="error-code">ERR_SOCKS_CONNECTION_FAILED</div>' + ("x" * 185000) + "</body></html>"
+    st = jm._CFPageState(html=err_html, title="18comic.vip", clearance=None, url="chrome-error://chromewebdata/")
+    assert st.browser_error == "ERR_SOCKS_CONNECTION_FAILED"
+    assert st.passed is False
+
+    class ErrDriver:
+        page_source = err_html
+        title = "18comic.vip"
+        current_url = "chrome-error://chromewebdata/"
+        def get_cookies(self): return []
+
+    with pytest.raises(jm.JmProxyError):
+        jm._solve_cf_challenge(ErrDriver(), logging.getLogger("t"), proxy="socks5://127.0.0.1:41080")
+
+
+def test_driver_dead_aborts_immediately_as_browser_crashed(monkeypatch):
+    """ChromeDriver 报 Connection refused 时必须立刻抛 JmBrowserCrashed,不得空转点击误报 CF。"""
+    import pytest
+    jm = load_jm_module()
+    monkeypatch.setattr(jm.time, "sleep", lambda _s: None)
+
+    class DeadDriver:
+        clicks = 0
+        @property
+        def page_source(self):
+            raise ConnectionRefusedError("[Errno 111] Connection refused")
+        @property
+        def title(self):
+            raise ConnectionRefusedError("[Errno 111] Connection refused")
+        def get_cookies(self):
+            raise ConnectionRefusedError("[Errno 111] Connection refused")
+        def uc_gui_click_captcha(self):
+            self.clicks += 1
+
+    d = DeadDriver()
+    with pytest.raises(jm.JmBrowserCrashed):
+        jm._solve_cf_challenge(d, logging.getLogger("t"))
+    assert d.clicks == 0
+
+
+def test_origin_5xx_not_misclassified_as_cf_block():
+    """源站 502/503/504 虽含 cf-error-details 模板,不得判为 CF 终态封锁(v1.8.0)。"""
+    jm = load_jm_module()
+    html_502 = "<html><head><title>18comic.vip | 502: Bad gateway</title></head><body class='cf-error-details'>Error code 502</body></html>"
+    assert jm._is_origin_5xx_page(html_502, "18comic.vip | 502: Bad gateway") is True
+    assert jm._is_cf_blocked_page(html_502, "18comic.vip | 502: Bad gateway") is False
+    assert jm._is_cf_challenge_page(html_502, "18comic.vip | 502: Bad gateway") is False
+
+
+def test_attempt_once_does_not_fallback_to_direct_after_proxy_passed_cf(monkeypatch):
+    """主代理已过 CF 盾后的后续进程/业务异常,不得回退直连去消耗直连 IP 的 CF 信任分。"""
+    import pytest
+    jm = load_jm_module()
+    called_outlets: list[str | None] = []
+
+    def fake_via_outlet(config, context, logger, proxy):
+        called_outlets.append(proxy)
+        raise jm.JmBrowserCrashed("driver crashed after login", cf_passed=True)
+
+    monkeypatch.setattr(jm, "_attempt_via_outlet", fake_via_outlet)
+    with pytest.raises(jm.JmBrowserCrashed):
+        jm._attempt_once({"proxy": "socks5://127.0.0.1:41080"}, None, logging.getLogger("t"))
+    assert called_outlets == ["socks5://127.0.0.1:41080"]
+
+
+def test_attempt_once_does_not_fallback_to_direct_by_default_when_proxy_set(monkeypatch):
+    """v1.9.0: 配置了 proxy 时默认 fallback_direct=False,代理挂了不盲目回退机房直连烧分。"""
+    import pytest
+    jm = load_jm_module()
+    called_outlets: list[str | None] = []
+
+    def fake_via_outlet(config, context, logger, proxy):
+        called_outlets.append(proxy)
+        raise jm.JmProxyError("proxy down")
+
+    monkeypatch.setattr(jm, "_attempt_via_outlet", fake_via_outlet)
+    with pytest.raises(jm.JmProxyError):
+        jm._attempt_once({"proxy": "socks5://127.0.0.1:41080"}, None, logging.getLogger("t"))
+    assert called_outlets == ["socks5://127.0.0.1:41080"]
+
+
+def test_attempt_once_falls_back_to_direct_when_explicitly_enabled(monkeypatch):
+    """显式开启 fallback_direct=True 时,主代理不可达正常回退本机直连。"""
+    jm = load_jm_module()
+    called_outlets: list[str | None] = []
+
+    def fake_via_outlet(config, context, logger, proxy):
+        called_outlets.append(proxy)
+        if proxy:
+            raise jm.JmProxyError("proxy down")
+        return jm.RunResult(success=True, message="ok")
+
+    monkeypatch.setattr(jm, "_attempt_via_outlet", fake_via_outlet)
+    res = jm._attempt_once(
+        {"proxy": "socks5://127.0.0.1:41080", "fallback_direct": True},
+        None,
+        logging.getLogger("t"),
+    )
+    assert res.success is True
+    assert called_outlets == ["socks5://127.0.0.1:41080", None]
+
+
+# ---- v1.9.0: Pure CDP 适配 + 登录稳态 + 持久化 Profile + 45KB/多语言 CF + 多出口与熔断 ----
+
+def test_is_cf_challenge_page_catches_45kb_and_localized_titles():
+    """run 539 实测 CF 挑战页已涨至 44.7KB,且德国出口可能返德语/繁体 title。"""
+    jm = load_jm_module()
+    html_45k = "<html><body>" + ("a" * 44700) + "cf_chl_opt turnstile</body></html>"
+    assert jm._is_cf_challenge_page(html_45k, "Unknown Title") is True
+    assert jm._is_cf_challenge_page("<html>x</html>", "請稍候...") is True
+    assert jm._is_cf_challenge_page("<html>x</html>", "Einen Moment bitte...") is True
+    # 550KB 真首页仍不受影响
+    real_home = "<html>" + ("h" * 540000) + "challenge-platform</html>"
+    assert jm._is_cf_challenge_page(real_home, "最新的English Manga Comics - 禁漫天堂") is False
+
+
+def test_solve_cf_challenge_ignores_stale_profile_clearance_on_entry(monkeypatch):
+    """持久化 Profile 残留旧 cf_clearance 且进站仍在挑战页时,不得拿旧值白跑一次重导航。"""
+    jm = load_jm_module()
+    monkeypatch.setattr(jm.time, "sleep", lambda _s: None)
+
+    class StaleCookieDriver:
+        def __init__(self):
+            self.clicks = 0
+            self.opens: list[str] = []
+            self.passed = False
+
+        @property
+        def page_source(self):
+            return ("<html>" + "h" * 60000 + "</html>") if self.passed else "<html>turnstile</html>"
+
+        @property
+        def title(self):
+            return "禁漫天堂" if self.passed else "Just a moment..."
+
+        def get_cookies(self):
+            return [{"name": "cf_clearance", "value": "yesterday-expired"}]
+
+        def uc_gui_click_captcha(self):
+            self.clicks += 1
+            self.passed = True
+
+        def uc_open_with_reconnect(self, url, reconnect_time=4):
+            self.opens.append(url)
+
+    d = StaleCookieDriver()
+    st = jm._solve_cf_challenge(d, logging.getLogger("t"), post_click_wait_sec=1)
+    assert st.passed is True
+    assert d.clicks == 1
+    assert d.opens == []
+
+
+def test_solve_cf_challenge_waits_extra_when_verifying_spinner_with_new_clearance(monkeypatch):
+    """拿到新发 clearance 且页面正处于 Verifying you are human 转圈时,先额外静默 6s 看是否自跳。"""
+    jm = load_jm_module()
+    sleeps: list[float] = []
+    monkeypatch.setattr(jm.time, "sleep", lambda s: sleeps.append(s))
+
+    class VerifyingDriver:
+        def __init__(self):
+            self.reads = 0
+            self.clicks = 0
+            self.opens: list[str] = []
+
+        @property
+        def page_source(self):
+            self.reads += 1
+            # 第 1 次初始读:未点; 第 2/3 次点完 12s 内:转圈中; 第 4 次额外静默 6s 后:已进真首页
+            if self.reads >= 4:
+                return "<html>" + ("h" * 60000) + "</html>"
+            if self.clicks:
+                return "<html>Verifying you are human. This may take a few seconds. turnstile</html>"
+            return "<html>turnstile Verify you are human</html>"
+
+        @property
+        def title(self):
+            return "禁漫天堂" if self.reads >= 4 else "Just a moment..."
+
+        def get_cookies(self):
+            return [{"name": "cf_clearance", "value": "fresh-1"}] if self.clicks else []
+
+        def uc_gui_click_captcha(self):
+            self.clicks += 1
+
+        def uc_open_with_reconnect(self, url, reconnect_time=4):
+            self.opens.append(url)
+
+    d = VerifyingDriver()
+    st = jm._solve_cf_challenge(d, logging.getLogger("t"), post_click_wait_sec=12)
+    assert st.passed is True
+    assert d.clicks == 1
+    assert d.opens == []
+    assert 6 in sleeps
+
+
+def test_wait_for_login_completion_detects_cookie_and_explicit_cred_error(monkeypatch):
+    """登录轮询:新增 remember cookie 时立刻返回 True;弹窗报密码错误时立刻抛 explicit_cred_error。"""
+    import pytest
+    jm = load_jm_module()
+    monkeypatch.setattr(jm.time, "sleep", lambda _s: None)
+
+    class OkLoginDriver:
+        def __init__(self):
+            self.polls = 0
+
+        def get_cookies(self):
+            self.polls += 1
+            if self.polls >= 2:
+                return [{"name": "AVS", "value": "s1"}, {"name": "remember", "value": "tok180"}]
+            return [{"name": "AVS", "value": "s1"}]
+
+        def execute_script(self, script, *args):
+            return "" if "alert-danger" in script else False
+
+    assert jm._wait_for_login_completion(
+        OkLoginDriver(), {"AVS": "s1"}, logging.getLogger("t"), timeout_sec=10
+    ) is True
+
+    class BadCredDriver:
+        def get_cookies(self):
+            return [{"name": "AVS", "value": "s1"}]
+
+        def execute_script(self, script, *args):
+            if "alert-danger" in script:
+                return "帳號或密碼錯誤，請重試"
+            return False
+
+    with pytest.raises(jm.JmLoginFailed) as ei:
+        jm._wait_for_login_completion(
+            BadCredDriver(), {"AVS": "s1"}, logging.getLogger("t"), timeout_sec=10
+        )
+    assert ei.value.diag.get("explicit_cred_error") is True
+
+
+def test_login_and_verify_retries_in_same_session_without_explicit_cred_error(monkeypatch):
+    """历史 7/7 次偶发故障根治:无明确账密错时先在已过 CF 的同一会话重登一次,不重过 CF。"""
+    jm = load_jm_module()
+    monkeypatch.setattr(jm.time, "sleep", lambda _s: None)
+    calls = {"login": 0, "user": 0}
+
+    def fake_login(driver, u, p, logger):
+        calls["login"] += 1
+
+    def fake_goto_user(driver, logger, **kwargs):
+        calls["user"] += 1
+        if calls["user"] == 1:
+            raise jm.JmLoginFailed("未生效", explicit_cred_error=False)
+        return "76"
+
+    monkeypatch.setattr(jm, "_genuine_login", fake_login)
+    monkeypatch.setattr(jm, "_goto_user_and_get_daily_id", fake_goto_user)
+
+    class DummyDriver:
+        def default_get(self, url):
+            pass
+
+    daily_id, via = jm._login_and_verify(DummyDriver(), "u", "p", logging.getLogger("t"))
+    assert daily_id == "76" and via == "user_page"
+    assert calls == {"login": 2, "user": 2}
+
+
+def test_multi_proxy_switch_and_zero_clearance_circuit_breaker(monkeypatch):
+    """多备用代理按序切换 + 0-clearance 熔断防止重复狂点烧烂 IP。"""
+    jm = load_jm_module()
+    monkeypatch.setattr(jm.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(jm, "_ensure_dependencies", lambda *a, **k: None)
+
+    assert jm._parse_proxy_list(" socks5://127.0.0.1:41080 , socks5://127.0.0.1:41081\nsocks5://127.0.0.1:41080 ") == [
+        "socks5://127.0.0.1:41080",
+        "socks5://127.0.0.1:41081",
+    ]
+
+    # 1) 备用出口接力成功
+    seen: list[str | None] = []
+
+    def fake_outlet_switch(config, context, logger, proxy):
+        seen.append(proxy)
+        if proxy == "socks5://127.0.0.1:41080":
+            raise jm.JmProxyError("primary down")
+        return jm.RunResult(success=True, message="ok")
+
+    monkeypatch.setattr(jm, "_attempt_via_outlet", fake_outlet_switch)
+    res = jm._attempt_once(
+        {"proxy": "socks5://127.0.0.1:41080,socks5://127.0.0.1:41081"},
+        None,
+        logging.getLogger("t"),
+    )
+    assert res.success is True
+    assert seen == ["socks5://127.0.0.1:41080", "socks5://127.0.0.1:41081"]
+
+    # 2) 单出口 0-clearance 熔断:max_retries=3 但第 1 轮即触发熔断,绝不跑第 2、3 轮
+    calls = 0
+
+    def fake_burned(config, context, logger, proxy):
+        nonlocal calls
+        calls += 1
+        raise jm.JmCloudflareBlocked("blocked", zero_clearance=True)
+
+    monkeypatch.setattr(jm, "_attempt_via_outlet", fake_burned)
+    from types import SimpleNamespace
+    ctx = SimpleNamespace(
+        logger=logging.getLogger("t"), run_id=1, instance_id=1,
+        trigger_type="manual", timeout_sec=600, data_dir="",
+    )
+    out = jm.run(
+        {"username": "u", "password": "p", "proxy": "socks5://127.0.0.1:41080", "max_retries": 3},
+        ctx,
+    )
+    assert out.success is False
+    assert calls == 1
+    assert out.data.get("burned_outlets") == ["socks5://127.0.0.1:41080"]
+
+
+def test_cdp_adapter_normalizes_cookies_and_executes_parameterized_js():
+    """_CdpDriverAdapter 规范化 mycdp Cookie 对象、支持带参数 JS 包装及优雅关库。"""
+    jm = load_jm_module()
+    from types import SimpleNamespace
+
+    eval_scripts: list[str] = []
+    quit_called = []
+
+    class FakeSb:
+        driver = SimpleNamespace()
+        def get_page_source(self, include_shadow_dom=False): return "<html>ok</html>"
+        def get_title(self): return None
+        def get_current_url(self): return "https://18comic.vip/"
+        def get_all_cookies(self):
+            return [SimpleNamespace(name="cf_clearance", value="abc123", domain=".18comic.vip", path="/")]
+        def evaluate(self, expr):
+            eval_scripts.append(expr)
+            return "OK"
+        def open(self, url): pass
+        def solve_captcha(self): return True
+        def quit(self): quit_called.append(True)
+
+    adapter = jm._CdpDriverAdapter(FakeSb(), logging.getLogger("t"))
+    assert adapter.is_cdp_mode is True
+    assert adapter.title == ""
+    assert jm._get_cf_clearance(adapter) == "abc123"
+    assert adapter.execute_script("return arguments[0];", "hello") == "OK"
+    assert '"hello"' in eval_scripts[-1]
+    adapter.quit()
+    assert quit_called == [True]
+
+
+def test_prepare_profile_dir_cleans_stale_locks(tmp_path):
+    """持久化 Profile 启动前清理残留锁文件(SingletonLock 等)但保留 Cookies。"""
+    jm = load_jm_module()
+    from types import SimpleNamespace
+    prof = tmp_path / "chrome_profile"
+    (prof / "Default").mkdir(parents=True)
+    lock = prof / "SingletonLock"
+    lock.write_text("stale", encoding="utf-8")
+    ck = prof / "Default" / "Cookies"
+    ck.write_bytes(b"sqlite-data")
+
+    ctx = SimpleNamespace(data_dir=str(tmp_path))
+    got = jm._prepare_profile_dir(ctx, True, logging.getLogger("t"))
+    assert got == str(prof)
+    assert not lock.exists()
+    assert ck.exists()
+
+
+def test_genuine_click_skips_uc_click_when_element_invisible():
+    """不可见按钮(如 modal 内的 .login_submit)直接秒切 JS click,不触发 7 秒 uc_click 等待。"""
+    jm = load_jm_module()
+    uc_called = []
+    js_clicked = []
+
+    class FastDriver:
+        def uc_click(self, sel):
+            uc_called.append(sel)
+
+        def execute_script(self, script, *args):
+            if "getComputedStyle" in script:
+                return False
+            if "el.click()" in script:
+                js_clicked.append(args)
+                return True
+            return None
+
+    ok = jm._genuine_click(FastDriver(), ".login_submit", "登录按钮", logging.getLogger("t"))
+    assert ok is True
+    assert uc_called == []
+    assert js_clicked == [(".login_submit",)]
+
+
 # ---- 静态守护:不得调用未定义的模块私有函数(py_compile 查不出这类错) ----
 
 def _collect_defined_names(tree) -> set[str]:

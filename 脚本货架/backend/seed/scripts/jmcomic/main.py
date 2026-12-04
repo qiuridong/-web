@@ -1,7 +1,7 @@
-r"""JMComic(18comic.vip)每日签到 — v1.7.4 全程真浏览器(账密登录 + 真实点击签到,CF 点击时序修复)。
+r"""JMComic(18comic.vip)每日签到 — v1.9.0 Pure CDP 双引擎 + 登录稳态根治 + 持久化 Profile + 多出口防烧分。
 
 ================================================================
-为什么是 v1.6.x(2026-06-17/18 多轮真机验证后的最终方向)
+为什么是全真浏览器路线(2026-06-17/18 多轮真机验证后的方向)
 ================================================================
 6-17 起 Cloudflare 把这站的防护等级调高:**只有"真实浏览器上下文"里的请求才认 cf_clearance**。
 逐一排除(全部真机验证):
@@ -11,86 +11,51 @@ r"""JMComic(18comic.vip)每日签到 — v1.7.4 全程真浏览器(账密登录 
 
 结论:别再把 cf_clearance 拿出来给独立客户端/脚本 fetch 重放了。**让登录和签到都在真浏览器里、以真实点击触发页面自己的 $.post 完成**,这才和"真人能成功"对齐。
 
-实现要点:
-- SeleniumBase UC(uc=True)+ Xvfb 虚拟屏(无头服务器靠它;过 CF 的 uc_gui_click_captcha 一直在 Xvfb 上跑,有效)。
-- 登录:导航首页过 CF → 显示 #login-modal → 填 #login_username_/#login_password → **uc_click('.login_submit')**
-  真实点击 → 触发页面原生 `$.post('/login')`(genuine 上下文,CF 放行)。
-- 签到:导航 /user/(已登录) → 显示 #bouns-popup → **uc_click('.login-bouns')** 真实点击 →
-  触发页面原生 `$.post('/ajax/user_daily_sign')`。
-- 结果判定:读页面 DOM(不发任何额外请求)。.login-bouns 被禁用 / 文字含"已簽到" = 已签;
-  /user/ 含 data-dailyid = 已登录。
-- **关键**:全程不用 requests / 不用 execute_async_script fetch / 不用 curl —— 这些都会被 CF 当程序请求拦。
-  点击用 uc_click(CDP 断开重连,模拟真人);读取用 driver.page_source(读已加载的 DOM,非请求)。
-
-DOM 选择器(抓包还原 jm2.har / jm.har):
-- 登录模态框 #login-modal;用户名 #login_username_;密码 #login_password;记住180天 #login_remember;
-  提交按钮 .login_submit(点它 → 页面 serialize 表单 + '&submit_login=1' → $.post('/login'))
-- 签到弹窗 #bouns-popup;签到按钮 .login-bouns("立即簽到");已签 → 按钮禁用 + 文字"已簽到"
-- /login 会 301 跳首页(https://18comic.vip),登录表单在首页 DOM
-
-历史:v1.0/1.1 selenium+requests | v1.2/1.3 浏览器内 fetch | v1.4/1.5 curl_cffi(+代理)| v1.6 全真浏览器
-v1.6.1:首页大 HTML/广告浮层适配。等登录按钮真正出现,失败重导航一次;点击前隐藏广告/浮层但保留目标 modal;失败输出 DOM 诊断。
-v1.6.2:① CF 拦截页检测扩到 "Attention Required"/被封锁/1020(原来只认 "Just a moment",会把被封页误当过盾);
-       ② 出口回退——配了 proxy 先走 proxy,被 CF 拦/页面加载不出/网络错则自动回退本机 VPS IP 直连(真人验证过能成功的环境),不消耗 max_retries;
-       ③ 重导航补一次 Turnstile 点击 + 过 CF 阶段输出 title/page_len 诊断。
-v1.6.3:修 v1.6.2 误判——CF 的 challenge-platform 脚本会注入所有经其代理的页面(含 537KB 真首页),旧判定把真首页也当挑战页 → 本机过了 CF 却被判失败。
-       改用 title 强特征 + 页面体积守卫(真首页 >100KB 不再误判),全部判定点传入 title;过 CF 点击间隔 6→9 秒(给 Turnstile 更充裕评估时间)。
-v1.6.4:修过渡态竞态——点击 Turnstile 拿到 cf_clearance 后,页面可能还停在 "Just a moment" 过渡页(JS 正跳转真首页),旧逻辑立即判定会误抓这一瞬判失败。
-       拿到 clearance 后轮询等页面跳转到真首页(最多 ~24s);Attention Required/封锁是终态不会跳转,立即判失败回退本机(新增 _is_cf_blocked_page 区分)。
-v1.6.5:真机发现点击 captcha 后页面持续卡 "Just a moment" 不跳转(CDP 重连打断 CF 自动跳转),被动等无效。
-       借鉴 6-16 的 v1.1.0(拿到 cf_clearance 就够):拿到 clearance 后主动带 cookie 重新导航首页(uc_open_with_reconnect)最多 3 次,让 CF 放行真首页;封锁页(终态)不 reload 直接回退。
-v1.6.6:真机 run 121 本机已跑通过 CF→546KB 真首页→找到登录框→填表 OK,只差点击登录按钮失败(.login_submit 在 modal 里不可见,uc_click/普通 click 都要求可见)。
-       _genuine_click 加第三层 JS click 兜底(execute_script arguments[0].click()):绕过可见性直接触发 click handler → 页面原生 $.post(登录/签到非过 CF,请求仍由真浏览器发出,无需真人鼠标)。
-v1.7.0:真机确诊「登录成功但 /user/ 页面 JM 服务端 500」——2026-07-06 起 /user/ 持续 5xx(空响应),旧逻辑把它误判为账密错、无重试(run 178/179/180)。
-       (HAR 证实:首页 / 的 DOM 同样含 data-dailyid + #bouns-popup + .login-bouns;且 /user/ 5xx 早在 2026-05-23 HAR 即间歇出现,是本站老毛病。)
-       新增「/user/ 5xx 首页保底」:_looks_like_error_page 识别 5xx 错误页 → 抛 JmUserPageUnavailable(不判账密错) →
-       _attempt_via_outlet 保底改用首页(_get_daily_id_from_home + _genuine_sign(recheck_url=HOME_URL))完成签到。/user/ 恢复即自动走回正常路径。
-v1.7.1:依赖自举跨 VPS 根治——装到全新节点报 `E: Unable to locate package xvfb`(apt exit 100)。真因:全新机软件源索引为空,
-       旧逻辑不先 `apt-get update` 就 `apt-get install`,apt 定位不到包。改造 _ensure_dependencies:
-       ① 装任何系统包前先刷新软件源索引(带重试);② 非 root 自动加 sudo;③ 多发行版适配(apt/dnf/yum/zypper/pacman/apk)
-       + 各自包名映射 + 按发行版装 Chrome(.deb/.rpm);④ 非致命步骤 best-effort,Xvfb/Chrome 失败给可操作报错。
-v1.7.2:修 CF 通过状态误判——浏览器 cookie 存储中出现 cf_clearance 不等于当前挑战已被接受;截图仍显示
-       "Verify you are human" 时旧逻辑却记录“已拿 clearance”并连续重导航。改为页面状态是唯一通过判据:
-       只要仍是挑战页就继续点击 Turnstile;cookie 仅作诊断。每次点击后最多主动重导航一次,若仍是挑战页则回到点击流程,
-       不再把 cookie 存在误报为通过。
-v1.7.3:修 v1.7.2 引入的时序回归——真机 run #10 连续 5 次点击 Turnstile 无一被接受(v1.6.6/run 122 能过)。
-       比对发现业务侧(登录/填表/签到/复检)的等待一字未改,**唯一**被改动的时序就在点击 CF 之后那一段:
-       ① v1.6.6 是 `uc_gui_click_captcha()` → `time.sleep(9)` 全程静默、窗口内仅 1 次 get_cookies;
-          v1.7.2 换成 t=0 立刻读 + 每 1 秒读 html+title+cookies(同一窗口约 36 次 CDP 往返、静默 0 秒)。
-          UC 模式每次读属性都重新附着 CDP(Runtime.enable),正是 CF challenge-platform 的识别特征 ——
-          v1.6.5 早已记录「CDP 重连打断 CF 自动跳转」,v1.7.2 等于把这条教训反着做。
-          → 恢复"先完全静默(默认 9s,期间绝不碰 driver),再低频轮询(3s 一次)"。
-       ② v1.7.2 把重新导航塞进点击循环(每次点击后 reload 一次)。uc_open_with_reconnect 是全新导航 →
-          服务端发全新挑战,当次点击的进度全部作废,5 次点击互相清零(reloads=5),且触发条件只看 cookie
-          存在、不看是否新发,第 1 次的旧值会连累后面 4 次。
-          → 改成外层换挑战 / 内层在**同一个**挑战上连续点击;reload 只在轮次之间做,预算 2 次。
-       ③ `passed` 只判 `not challenge`,导航途中的空壳页(无 CF marker、title 空)会被当场判"CF 通过"、
-          一秒都不等,后续必然找不到 .login_submit。→ 新增 transitional(<5KB 且非封锁页)不算通过。
-       ④ 依赖:`page_source` 加异常保护(UC 断连瞬间读它旧版会把整轮判成"浏览器过 CF 异常");
-          tkinter 探测由 PATH 的 python3 改为 sys.executable(venv 节点会探错解释器,导致真正跑脚本的
-          解释器缺 tkinter → pyautogui import 失败 → 一次都点不动);提前用 --break-system-packages
-          预装 pyautogui(SeleniumBase 按需装的那条 pip 不带该参数,PEP 668 节点上会失败)。
-v1.7.4:修 v1.7.3 的过度纠正——真机 run 12 日志显示 9 次点击里 7 次都拿到**新发**的
-       cf_clearance,却因 v1.7.3「点击之间一律不导航」而一张都没用,全部白点。
-       clearance 是 CF 挑战通过后才下发的凭证:到手即说明服务端已认,页面还卡
-       "Just a moment" 只是最后一跳的 JS 被 UC 的 CDP 重连打断(v1.6.5 已记录)。
-       改为按**凭证是否新发**分流:新发 → 立刻带它导航首页补这一跳(v1.1.0/v1.6.5/
-       v1.6.6 制胜动作,run 122 靠它成功);陈旧/无 → 再点一次。每个 clearance 值只
-       敲门一次(用过即记入 used),既恢复制胜路径,又不会重演 v1.7.2 的 reloads=5 空转。
+历史演进:
+v1.0/1.1 selenium+requests | v1.2/1.3 浏览器内 fetch | v1.4/1.5 curl_cffi(+代理)| v1.6 全真浏览器
+v1.6.1~1.6.6:首页浮层清理 + 出口回退 + 体积守卫防误判 + JS click 兜底。
+v1.7.0~1.7.4:/user/ 5xx 首页保底 + 全新 VPS 依赖自举 + 页面状态为 CF 唯一事实源 + 点击后 9s 静默窗口 + 新发 clearance 立即敲门。
+v1.8.0:禁用弹窗拦截 + 站内同标签 default_get(根治 Chrome 158 弹窗杀进程) + 代理预检 + Chrome 错误页/驱动崩溃/源站 5xx 精准识别。
+v1.9.0(2026-12-04,基于 101 次生产日志实证的 A+B 全量升级):
+       ① Pure CDP Mode(sb_cdp)为主引擎,老 UC Mode 自动降级兜底:
+          彻底脱离 ChromeDriver(零 cdc_ 特征、零 Runtime.enable 泄漏、零弹窗杀进程),
+          内置 sb.solve_captcha() 穿 shadow-DOM 精准点击 Turnstile,支持对齐出口时区(tzone);
+       ② 根治 7/7 次偶发 JmLoginFailed(历史 #119/#128/#162/#208/#304/#368/#531):
+          - 不再点完登录盲睡 5s 硬跳 /user/ 掐断在途 $.post('/login'),改为最多 20s 轮询登录
+            Cookie(remember/remember_id/yuo1 或 AVS 变化)与 DOM 登录态;
+          - 区分明确账密错误文案(真 JmLoginFailed 不可重试)与登录未生效竞态(先在已过 CF
+            的同浏览器会话内重登一次,不重过 CF、不烧分,失败再允许外层重试);
+          - 修正匿名首页自带 "logout" 字符串导致的 logged_markers 误报;
+          - 元素不可见时直接走 JS click,省去每次登录+签到 14 秒无效等待;
+       ③ 持久化 Chrome Profile(user_data_dir):
+          保留浏览器历史缓存信誉与 180 天 remember 登录态(有效时直接跳过登录去签到),
+          启动清锁文件+限制缓存体积,退出前发 mycdp.browser.close() 保证 SQLite Cookies 刷盘;
+          进站若仍在挑战页自动将遗留旧 cf_clearance 标为已用,避免拿过期凭证空转;
+       ④ CF 细节与防烧分熔断:
+          - _is_cf_challenge_page 体积守卫 30KB → 80KB(实测挑战页已涨至 44.7KB),补全繁体/德语 title;
+          - 拿到新发 cf_clearance 且页面仍在 "Verifying you are human" 转圈时先额外静默 6s;
+          - 老 UC 模式 CF 敲门恢复 use_reconnect=True(带 --disable-popup-blocking),避免 CDP 附着态被拒;
+          - proxy 支持逗号/换行分隔多备用出口;配了 proxy 默认不盲目回退高风控机房直连(fallback_direct=False);
+          - 出口 0-clearance / 终态封锁熔断,杜绝 3 轮连点 12 次烧烂 IP;
+          - 移除 Ubuntu 26.04 已废弃的 libasound2 硬列表项。
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import random
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 # ============================================================
@@ -118,9 +83,62 @@ SEL_LOGIN_SUBMIT = ".login_submit"
 SEL_SIGN_POPUP = "#bouns-popup"
 SEL_SIGN_BTN = ".login-bouns"
 
-# 真业务页(首页 / /user/)实测 >100KB;CF 挑战/拦截页 <30KB;导航途中的空壳只有几百字节。
-# 这个下限只用来把"正在跳转的空壳"挡在"CF 已通过"之外,故取得比挑战页阈值更低,不会误伤。
+# 真业务页(首页 / /user/)实测 >500KB;CF 挑战/拦截页 2026-11 起已涨至 ~45KB;空壳页仅几百字节。
 _CF_MIN_REAL_PAGE_LEN = 5000
+_CF_MAX_CHALLENGE_PAGE_LEN = 80000
+
+_CF_CHALLENGE_TITLES = (
+    "just a moment",
+    "attention required",
+    "access denied",
+    "请稍候",
+    "请稍后",
+    "請稍候",
+    "請稍後",
+    "einen moment",
+    "un instant",
+    "un momento",
+)
+
+_CF_VERIFYING_TOKENS = (
+    "verifying you are human",
+    "checking your browser",
+    "performing security verification",
+    "正在验证您是否是真人",
+    "正在驗證您是否是真人",
+)
+
+# 明确提示账号或密码有误的文案(仅命中这些才定性为不可重试的真账密错误)
+_CREDENTIAL_ERROR_TOKENS = (
+    "密碼錯誤",
+    "密码错误",
+    "帳號或密碼",
+    "账号或密码",
+    "用戶名或密碼",
+    "用户名或密码",
+    "帳號不存在",
+    "账号不存在",
+    "用戶不存在",
+    "用户不存在",
+    "登入失敗",
+    "登录失败",
+    "invalid username",
+    "invalid password",
+    "incorrect password",
+    "wrong password",
+)
+
+# 明确代表已登录的记住态 Cookie 名(注意 AVS 是 PHP session,匿名页也有,只比值变更)
+_AUTH_COOKIE_NAMES = ("remember", "remember_id", "yuo1")
+
+# Chrome 持久化 Profile 缓存清理上限(字节):只清缓存目录,不动 Cookies / Local Storage
+_PROFILE_MAX_CACHE_BYTES = 200 * 1024 * 1024
+_PROFILE_LOCK_FILES = (
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    "DevToolsActivePort",
+)
 
 
 # ============================================================
@@ -144,17 +162,16 @@ class JmCloudflareBlocked(JmError):
 
 
 class JmLoginFailed(JmError):
-    """账号/密码错误(登录后仍非登录态且判定为凭证问题)。无重试价值。"""
+    """账号/密码错误或登录后仍非登录态。explicit_cred_error=True 时无重试价值。"""
 
 
 class JmUserPageUnavailable(JmError):
     """/user/ 页面 JM 服务端 5xx 不可用(空/错误页,与登录态/账密无关)。
-    触发保底:改用首页(/)完成签到(首页 DOM 同样含 data-dailyid + #bouns-popup + .login-bouns)。
-    /user/ 间歇 5xx 是本站老毛病(2026-05-23 HAR 即见 503),不可判为账密错、不该放弃。"""
+    触发保底:改用首页(/)完成签到(首页 DOM 同样含 data-dailyid + #bouns-popup + .login-bouns)。"""
 
 
 class JmLoginEndpointError(JmError):
-    """登录流程异常(模态框未出现 / 点击失败 / 登录后仍未登录态)。可重试。"""
+    """登录流程异常(模态框未出现 / 点击失败 / 登录请求超时未生效)。可重试。"""
 
 
 class JmSignEndpointError(JmError):
@@ -165,21 +182,19 @@ class JmNetworkError(JmError):
     """浏览器导航/交互的底层异常。"""
 
 
+class JmProxyError(JmError):
+    """代理不可达 / 上游建链失败 / Chrome 代理错误页(出口级故障,可切备用出口)。"""
+
+
+class JmBrowserCrashed(JmError):
+    """Chrome 或 ChromeDriver 进程已断开/崩溃(绝不可伪装成 CF 拦截继续空转)。"""
+
+
 # ============================================================
 # 依赖自动安装(seleniumbase + xvfbwrapper + 系统库 + Chrome)
-#
-# 设计目标(2026-07-12 v1.7.1):让本脚本能在**任意全新 Linux VPS**上自举依赖。
-# 全新机 / 精简镜像的软件源索引(/var/lib/apt/lists)常为空,若不先刷新就 install,
-# 会报 `E: Unable to locate package`(apt exit 100)—— 这正是"装到新节点就失败"的头号坑。
-# 因此本模块:① 装任何系统包前先刷新软件源索引(带重试);② 非 root 自动加 sudo;
-# ③ 多发行版包管理器适配(apt/dnf/yum/zypper/pacman/apk)+ 各自包名映射;
-# ④ 非致命步骤 best-effort,致命步骤(Xvfb/Chrome)失败时给出可操作的明确报错。
 # ============================================================
-
-# 受支持的系统包管理器,按此顺序探测(先命中先用)
 _PKG_MANAGERS = ("apt-get", "dnf", "yum", "zypper", "pacman", "apk")
 
-# 逻辑依赖 → 各包管理器下的具体包名。缺某管理器的键 = 该系统无需/靠依赖解析自动带。
 _SYS_PKG_MAP: dict[str, dict[str, list[str]]] = {
     "xvfb": {
         "apt-get": ["xvfb"],
@@ -197,10 +212,10 @@ _SYS_PKG_MAP: dict[str, dict[str, list[str]]] = {
         "pacman": ["tk"],
         "apk": ["python3-tkinter"],
     },
-    # Chrome 运行库:仅 Debian/Ubuntu 显式列(其余发行版靠 Chrome 包自身依赖解析)
+    # Chrome 运行库:仅 Debian/Ubuntu 显式列(v1.9.0 移除 Ubuntu 26.04 废弃的 libasound2,由 chrome .deb 自动补齐)
     "chrome_libs": {
         "apt-get": [
-            "libnspr4", "libnss3", "libgbm1", "libasound2",
+            "libnspr4", "libnss3", "libgbm1",
             "libx11-xcb1", "libxcb-dri3-0", "libdrm2",
             "libxcomposite1", "libxdamage1", "libxrandr2",
             "libpango-1.0-0", "libcairo2", "libatspi2.0-0",
@@ -224,11 +239,7 @@ def _detect_pkg_mgr() -> str | None:
 
 
 def _priv_prefix() -> list[str] | None:
-    """系统包命令的提权前缀:
-    - root(euid==0)→ [](直接执行)
-    - 非 root 但有 sudo → ['sudo', '-n'](非交互免密;要密码会立即失败而非挂起)
-    - 非 root 且无 sudo → None(无法安装系统包,上层据此明确报错)
-    """
+    """系统包命令的提权前缀:root → [],非 root 有 sudo → ['sudo', '-n'],否则 None。"""
     if getattr(os, "geteuid", lambda: 1)() == 0:
         return []
     if _which("sudo"):
@@ -237,12 +248,10 @@ def _priv_prefix() -> list[str] | None:
 
 
 def _apt_env_prefix() -> list[str]:
-    """apt 非交互前缀:用 `env VAR=..` 形式,确保经 sudo 也不丢环境变量。"""
     return ["env", "DEBIAN_FRONTEND=noninteractive"]
 
 
 def _pkg_update_cmd(mgr: str, priv: list[str]) -> list[str]:
-    """刷新软件源索引的命令(全新机首装必需,规避 'Unable to locate package')。"""
     return {
         "apt-get": priv + _apt_env_prefix() + ["apt-get", "update", "-y"],
         "dnf": priv + ["dnf", "-y", "makecache"],
@@ -254,7 +263,6 @@ def _pkg_update_cmd(mgr: str, priv: list[str]) -> list[str]:
 
 
 def _pkg_install_cmd(mgr: str, priv: list[str], pkgs: list[str]) -> list[str]:
-    """安装若干系统包的命令(各发行版语法)。"""
     return {
         "apt-get": priv + _apt_env_prefix() + ["apt-get", "install", "-y", *pkgs],
         "dnf": priv + ["dnf", "install", "-y", *pkgs],
@@ -266,7 +274,6 @@ def _pkg_install_cmd(mgr: str, priv: list[str], pkgs: list[str]) -> list[str]:
 
 
 def _dep_run(cmd: list[str], logger, *, check: bool = False, timeout: int = 900):
-    """跑一条系统命令:统一超时 + 失败时打印尾部日志。check=True 时失败 raise。"""
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -283,7 +290,6 @@ def _dep_run(cmd: list[str], logger, *, check: bool = False, timeout: int = 900)
 
 
 def _refresh_pkg_index(mgr: str, priv: list[str], logger) -> bool:
-    """刷新软件源索引(带 3 次重试,应对全新机网络抖动)。返回是否成功。"""
     for attempt in range(3):
         proc = _dep_run(_pkg_update_cmd(mgr, priv), logger, timeout=300)
         if proc is not None and proc.returncode == 0:
@@ -294,7 +300,6 @@ def _refresh_pkg_index(mgr: str, priv: list[str], logger) -> bool:
 
 
 def _apt_enable_universe(priv: list[str], logger) -> bool:
-    """Ubuntu 上 xvfb 属 universe 组件;精简镜像可能未启用 → 尝试启用(best-effort)。"""
     tool = "add-apt-repository" if _which("add-apt-repository") else (
         "apt-add-repository" if _which("apt-add-repository") else None)
     if tool is None:
@@ -305,7 +310,6 @@ def _apt_enable_universe(priv: list[str], logger) -> bool:
 
 
 def _install_chrome(mgr: str, priv: list[str], logger) -> None:
-    """按发行版安装 Google Chrome Stable。装不上给可操作报错。"""
     logger.info("未检测到 Google Chrome,正在安装 Chrome Stable...")
     if mgr == "apt-get":
         url = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
@@ -316,7 +320,6 @@ def _install_chrome(mgr: str, priv: list[str], logger) -> None:
             raise RuntimeError("下载 Chrome .deb 失败(节点网络不可达 dl.google.com?)")
         proc = _dep_run(_pkg_install_cmd("apt-get", priv, ["/tmp/chrome.deb"]), logger, timeout=600)
         if proc is None or proc.returncode != 0:
-            # 老 apt 不支持直接装本地 deb → dpkg + apt-get -f install 补依赖兜底
             logger.info("apt 直装本地 deb 失败,改用 dpkg + apt-get -f install 兜底...")
             _dep_run(priv + ["dpkg", "-i", "/tmp/chrome.deb"], logger, timeout=300)
             _dep_run(priv + _apt_env_prefix() + ["apt-get", "install", "-y", "-f"], logger, timeout=600)
@@ -339,16 +342,7 @@ def _install_chrome(mgr: str, priv: list[str], logger) -> None:
 
 
 def _ensure_linux_system_deps(logger) -> None:
-    """在 Linux 无头节点上装齐 Xvfb + tkinter + Chrome 运行库 + Google Chrome。
-
-    关键:装任何系统包前先刷新软件源索引,规避全新 VPS 的
-    `E: Unable to locate package`(本脚本 2026-07-12 装到新节点失败的真因)。
-    """
     need_xvfb = not _which("Xvfb")
-    # ⚠️ 必须用 sys.executable 探测,不能用 PATH 上的 python3(v1.7.3 修):
-    # pip 装包装进的是 sys.executable 的环境,pyautogui 也是在这个解释器里 import tkinter。
-    # 节点用 venv 跑 agent 时两者可能不是同一个解释器 —— 探到系统 python3 有 tkinter 就跳过安装,
-    # 而真正跑脚本的解释器仍缺 tkinter,结果 pyautogui import 失败 → Turnstile 一次都点不动。
     need_tk = subprocess.run(
         [sys.executable, "-c", "import tkinter"], capture_output=True
     ).returncode != 0
@@ -374,13 +368,11 @@ def _ensure_linux_system_deps(logger) -> None:
     if not _refresh_pkg_index(mgr, priv, logger):
         logger.warning("软件源刷新未成功(网络受限?),仍继续尝试安装(本地已有索引时可能可用)")
 
-    # 1) Chrome 运行库(best-effort:个别库缺失不致命,装 Chrome 本体时会再补齐依赖)
     chrome_libs = _SYS_PKG_MAP["chrome_libs"].get(mgr, [])
     if chrome_libs and (need_xvfb or not has_chrome):
         logger.info("安装 Chrome 运行库(best-effort)...")
         _dep_run(_pkg_install_cmd(mgr, priv, chrome_libs), logger, timeout=600)
 
-    # 2) Xvfb + tkinter —— 无头点击签到必需,装不上必须明确报错
     essential: list[str] = []
     if need_xvfb:
         essential += _SYS_PKG_MAP["xvfb"].get(mgr, [])
@@ -403,13 +395,11 @@ def _ensure_linux_system_deps(logger) -> None:
             raise RuntimeError("Xvfb 已尝试安装但仍不可用,无头节点无法启动 Chrome。")
         logger.info("系统依赖安装完成")
 
-    # 3) Google Chrome 本体
     if not has_chrome:
         _install_chrome(mgr, priv, logger)
 
 
-def _ensure_dependencies(logger) -> None:
-    # Python 依赖(pip)—— 与发行版/出口无关
+def _ensure_dependencies(logger, *, need_chromedriver: bool = True) -> None:
     required_packages = {"seleniumbase": "seleniumbase", "xvfbwrapper": "xvfbwrapper"}
     missing = [pkg for mod, pkg in required_packages.items() if importlib.util.find_spec(mod) is None]
     if missing:
@@ -420,13 +410,8 @@ def _ensure_dependencies(logger) -> None:
         ])
         logger.info("Python 依赖安装完成")
 
-    # pyautogui —— uc_gui_click_captcha() 真实点击 Turnstile 的底层依赖(v1.7.3 提前装)。
-    # SeleniumBase 会在首次点击时按需 pip 安装它,但那条 pip **不带** --break-system-packages,
-    # 在 Debian 12+/Ubuntu 24.04 这类 PEP 668「externally-managed-environment」节点上会直接失败,
-    # 表现就是「每次点击都抛异常 → 一次都点不动 CF」。这里用兼容参数提前装好。
-    # best-effort:装不上不致命(SeleniumBase 仍会自己再试一次),但要留下明确日志。
     if importlib.util.find_spec("pyautogui") is None:
-        logger.info("预装 pyautogui(uc_gui_click_captcha 真实点击 Turnstile 的底层依赖)...")
+        logger.info("预装 pyautogui(Turnstile 真实鼠标点击兜底依赖)...")
         try:
             subprocess.check_call([
                 sys.executable, "-m", "pip", "install",
@@ -439,37 +424,501 @@ def _ensure_dependencies(logger) -> None:
                 "SeleniumBase 仍会按需自装,若日志出现「Turnstile 点击调用异常」请优先查这里。"
             )
 
-    # 系统依赖(仅 Linux 无头节点需要)
     if sys.platform.startswith("linux"):
         _ensure_linux_system_deps(logger)
 
-    # ChromeDriver(seleniumbase 自带下载,发行版无关)
-    try:
-        import seleniumbase
-        sb_drivers_dir = Path(seleniumbase.__file__).parent / "drivers"
-        has_driver = (sb_drivers_dir / "chromedriver").exists() or (sb_drivers_dir / "uc_driver").exists()
-    except Exception:
-        has_driver = False
-    if not has_driver:
-        logger.info("ChromeDriver 未找到,通过 seleniumbase 自动下载...")
-        subprocess.check_call(["seleniumbase", "install", "chromedriver"])
-        logger.info("ChromeDriver 安装完成")
+    # Pure CDP Mode(sb_cdp)不需要 chromedriver;仅 UC 模式或自动降级备用时才需要
+    if need_chromedriver:
+        try:
+            import seleniumbase
+            sb_drivers_dir = Path(seleniumbase.__file__).parent / "drivers"
+            has_driver = (sb_drivers_dir / "chromedriver").exists() or (sb_drivers_dir / "uc_driver").exists()
+        except Exception:
+            has_driver = False
+        if not has_driver:
+            logger.info("ChromeDriver 未找到,通过 seleniumbase 自动下载(供 UC 兜底)...")
+            subprocess.check_call(["seleniumbase", "install", "chromedriver"])
+            logger.info("ChromeDriver 安装完成")
 
 
 # ============================================================
-# 浏览器:Xvfb + UC,过 CF,保持存活
+# 代理列表解析 / 代理预检 / Chrome Profile 持久化 / 崩溃与错误页识别
+# ============================================================
+_DRIVER_DEAD_TYPES = (
+    "ConnectionRefusedError",
+    "MaxRetryError",
+    "NewConnectionError",
+    "InvalidSessionIdException",
+    "RemoteDisconnected",
+    "ConnectionClosedError",
+    "WebSocketException",
+)
+_DRIVER_DEAD_TOKENS = (
+    "connection refused",
+    "failed to establish a new connection",
+    "chrome not reachable",
+    "cannot connect to chrome",
+    "invalid session id",
+    "unable to connect to renderer",
+    "connection is closed",
+    "target closed",
+    "session closed",
+)
+_BROWSER_ERR_CODE_RE = re.compile(
+    r"\bERR_(?:SOCKS|PROXY|TUNNEL|CONNECTION|TIMED_OUT|NAME_NOT_RESOLVED|"
+    r"EMPTY_RESPONSE|SSL|CERT|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE)[A-Z0-9_]*\b"
+)
+_ORIGIN_5XX_TOKENS = (
+    "502: bad gateway",
+    "503 service temporarily unavailable",
+    "504: gateway time-out",
+    "504 gateway time-out",
+    "520: web server is returning an unknown error",
+    "521: web server is down",
+    "522: connection timed out",
+    "523: origin is unreachable",
+    "524: a timeout occurred",
+    "525: ssl handshake failed",
+    "error code 502",
+    "error code 503",
+    "error code 504",
+    "error code 520",
+    "error code 521",
+    "error code 522",
+    "error code 523",
+    "error code 524",
+    "bad gateway | cloudflare",
+    "gateway time-out | cloudflare",
+    "web server is down | cloudflare",
+    "connection timed out | cloudflare",
+    "a timeout occurred | cloudflare",
+)
+
+
+def _parse_proxy_list(raw: str | None) -> list[str]:
+    """解析 proxy 字段:支持单个地址或逗号/分号/换行分隔的多个备用出口,去重保序。"""
+    if not raw or not isinstance(raw, str):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,;\r\n]+", raw):
+        item = part.strip()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += (Path(root) / name).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _prepare_profile_dir(context: Any, persist_profile: bool, logger) -> str | None:
+    """准备持久化 Chrome Profile 目录(v1.9.0):清残留锁 + 超限自动清缓存(不动 Cookies)。"""
+    if not persist_profile:
+        return None
+    data_dir = str(getattr(context, "data_dir", "") or "").strip()
+    if not data_dir:
+        return None
+    prof = Path(data_dir) / "chrome_profile"
+    try:
+        prof.mkdir(parents=True, exist_ok=True)
+        # 清理异常崩溃残留锁文件,防止 Chrome 启动拒绝打开 profile
+        for lock_name in _PROFILE_LOCK_FILES:
+            lock_path = prof / lock_name
+            if lock_path.exists() or lock_path.is_symlink():
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+        # 定期控制缓存目录体积(不动 Default/Cookies 与 Local Storage)
+        cache_dirs = [
+            prof / "Default" / "Cache",
+            prof / "Default" / "Code Cache",
+            prof / "Default" / "GPUCache",
+            prof / "Default" / "Service Worker" / "CacheStorage",
+            prof / "ShaderCache",
+            prof / "GrShaderCache",
+        ]
+        cache_bytes = sum(_dir_size_bytes(d) for d in cache_dirs)
+        if cache_bytes > _PROFILE_MAX_CACHE_BYTES:
+            logger.info(
+                f"持久化 Profile 缓存达 {cache_bytes // (1024 * 1024)}MB > 200MB,清理缓存目录(保留 Cookies)..."
+            )
+            for d in cache_dirs:
+                if d.exists():
+                    shutil.rmtree(d, ignore_errors=True)
+        return str(prof)
+    except Exception as exc:
+        logger.warning(f"准备持久化 Profile 失败(改用临时 Profile): {type(exc).__name__}: {exc}")
+        return None
+
+
+def _is_driver_dead_exc(exc: BaseException | None) -> bool:
+    """判定异常是否表示 Chrome/ChromeDriver/CDP 连接已死亡(而非瞬时页面加载抖动)。"""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ in _DRIVER_DEAD_TYPES:
+            return True
+        msg = str(cur).lower()
+        if any(tok in msg for tok in _DRIVER_DEAD_TOKENS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _is_browser_error_page(html: str, title: str = "", url: str = "") -> str | None:
+    """检测 Chrome 内置网络/代理错误页(chrome-error://chromewebdata/ 等),返回错误码或 None。"""
+    u = (url or "").strip().lower()
+    raw_html = html or ""
+    low = raw_html.lower()
+    if u.startswith("chrome-error://"):
+        m = _BROWSER_ERR_CODE_RE.search(raw_html)
+        return m.group(0) if m else "chrome-error://"
+    if ("main-frame-error" in low or "neterror" in low) and "error-code" in low:
+        m = _BROWSER_ERR_CODE_RE.search(raw_html)
+        if m:
+            return m.group(0)
+        return "CHROME_NETERROR"
+    return None
+
+
+def _is_origin_5xx_page(html: str, title: str = "") -> bool:
+    """判断是否为源站 502/503/504/52x 错误页(即使经 Cloudflare 模板包装含 cf-error-details)。"""
+    low = (html or "").lower()
+    t = (title or "").lower()
+    combined = f"{t}\n{low[:8000]}"
+    return any(tok in combined for tok in _ORIGIN_5XX_TOKENS)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("对端提前关闭连接")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _preflight_proxy(
+    proxy: str,
+    logger,
+    *,
+    target_host: str = "18comic.vip",
+    target_port: int = 443,
+    timeout: float = 5.0,
+) -> None:
+    """开浏览器前 5 秒快检代理监听与上游建链能力(纯 TCP 建链即关,零 TLS/HTTP,不耗 CF 信任分)。"""
+    parsed = urlparse(proxy)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname
+    port = parsed.port
+    if not host or not port:
+        raise JmProxyError(f"代理地址格式非法: {proxy!r}", stage="proxy_preflight")
+
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except OSError as exc:
+        raise JmProxyError(
+            f"代理入口不可达({host}:{port}): {type(exc).__name__}: {exc}",
+            stage="proxy_preflight",
+        ) from exc
+
+    try:
+        sock.settimeout(timeout)
+        if scheme in ("socks5", "socks5h"):
+            sock.sendall(b"\x05\x01\x00")
+            ver, method = _recv_exact(sock, 2)
+            if ver != 5 or method != 0:
+                raise JmProxyError(
+                    f"SOCKS5 握手被拒(ver={ver} method={method}, Chrome 仅支持无认证 SOCKS5)",
+                    stage="proxy_preflight",
+                )
+            host_b = target_host.encode("ascii")
+            req = b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack(">H", target_port)
+            sock.sendall(req)
+            rep_hdr = _recv_exact(sock, 4)
+            if rep_hdr[0] != 5 or rep_hdr[1] != 0:
+                raise JmProxyError(
+                    f"代理上游建链失败({proxy} → {target_host}:{target_port}, SOCKS5 rep=0x{rep_hdr[1]:02x})",
+                    stage="proxy_preflight",
+                    socks5_rep=rep_hdr[1],
+                )
+            logger.info(f"✓ 代理预检通过({proxy} → {target_host}:{target_port} TCP 建链 OK)")
+        elif scheme in ("http", "https"):
+            req = (
+                f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
+                f"Host: {target_host}:{target_port}\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
+            resp = sock.recv(512).decode("latin1", errors="replace")
+            first_line = resp.splitlines()[0] if resp else ""
+            if " 200 " not in first_line:
+                raise JmProxyError(
+                    f"HTTP 代理 CONNECT 失败({proxy} → {target_host}:{target_port}): {first_line!r}",
+                    stage="proxy_preflight",
+                )
+            logger.info(f"✓ 代理预检通过({proxy} → {target_host}:{target_port} HTTP CONNECT OK)")
+        else:
+            logger.info(f"✓ 代理端口可达({host}:{port}, scheme={scheme or 'unknown'})")
+    except JmProxyError:
+        raise
+    except Exception as exc:
+        raise JmProxyError(
+            f"代理上游超时/异常({proxy} → {target_host}:{target_port}): {type(exc).__name__}: {exc}",
+            stage="proxy_preflight",
+        ) from exc
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+# ============================================================
+# Pure CDP Mode (sb_cdp) 适配器 (v1.9.0)
+# ============================================================
+class _CdpElement:
+    """将 CSS 选择器包装为兼容 WebElement 最小接口(.text / .is_enabled() / .click())。"""
+
+    def __init__(self, adapter: _CdpDriverAdapter, selector: str, index: int = 0) -> None:
+        self._adapter = adapter
+        self._selector = selector
+        self._index = index
+
+    @property
+    def text(self) -> str:
+        val = self._adapter.execute_script(
+            "var els=document.querySelectorAll(arguments[0]);"
+            "var el=els[arguments[1]];"
+            "return el ? (el.innerText || el.textContent || '') : '';",
+            self._selector,
+            self._index,
+        )
+        return str(val or "")
+
+    def is_enabled(self) -> bool:
+        val = self._adapter.execute_script(
+            "var els=document.querySelectorAll(arguments[0]);"
+            "var el=els[arguments[1]];"
+            "if(!el) return false;"
+            "return !el.disabled && !el.classList.contains('disabled') && el.getAttribute('aria-disabled')!=='true';",
+            self._selector,
+            self._index,
+        )
+        return bool(val)
+
+    def click(self) -> None:
+        if self._index == 0:
+            self._adapter._sb.click(self._selector)
+            return
+        self._adapter.execute_script(
+            "var els=document.querySelectorAll(arguments[0]);"
+            "var el=els[arguments[1]];"
+            "if(!el) throw new Error('element not found');"
+            "el.click();",
+            self._selector,
+            self._index,
+        )
+
+
+class _CdpDriverAdapter:
+    """将 SeleniumBase Pure CDP Mode (sb_cdp.Chrome) 适配为统一的 driver 接口。
+
+    优势(v1.9.0, 2026-12-04 在 us8-8 / Chrome 158 / SB 4.59.2 实测验证):
+    - 无 ChromeDriver 进程(零 cdc_ 特征、零 Runtime.enable 泄漏、无 Chrome 158 弹窗杀进程);
+    - sb.solve_captcha() 穿 shadow-DOM 精准定位 Turnstile,失败再兜底 gui_click_captcha();
+    - 退出前先发 mycdp.browser.close() 让持久化 Profile 的 SQLite Cookies 刷盘。
+    """
+
+    is_cdp_mode: bool = True
+
+    def __init__(self, sb: Any, logger: Any) -> None:
+        self._sb = sb
+        self._logger = logger
+
+    @property
+    def page_source(self) -> str:
+        return self._sb.get_page_source(include_shadow_dom=False) or ""
+
+    @property
+    def title(self) -> str:
+        return self._sb.get_title() or ""
+
+    @property
+    def current_url(self) -> str:
+        return self._sb.get_current_url() or ""
+
+    def get_cookies(self) -> list[dict[str, Any]]:
+        raw = self._sb.get_all_cookies() or []
+        out: list[dict[str, Any]] = []
+        for c in raw:
+            if isinstance(c, dict):
+                out.append(c)
+            else:
+                out.append({
+                    "name": getattr(c, "name", ""),
+                    "value": getattr(c, "value", ""),
+                    "domain": getattr(c, "domain", ""),
+                    "path": getattr(c, "path", "/"),
+                })
+        return out
+
+    def default_get(self, url: str) -> None:
+        self._sb.open(url)
+
+    def get(self, url: str) -> None:
+        self._sb.open(url)
+
+    def uc_open_with_reconnect(self, url: str, reconnect_time: int = 3) -> None:
+        self._sb.open(url)
+
+    def uc_gui_click_captcha(self) -> None:
+        # 优先 Pure CDP 的 shadow-DOM 精准点击;未命中或非致命异常时兜底 PyAutoGUI 点击
+        try:
+            res = self._sb.solve_captcha()
+            if res is not False:
+                return
+            self._logger.info("CDP solve_captcha 未命中已知选择器,回退 gui_click_captcha...")
+        except Exception as exc:
+            if _is_driver_dead_exc(exc):
+                raise
+            self._logger.warning(f"CDP solve_captcha 异常({type(exc).__name__}),回退 gui_click_captcha...")
+        self._sb.gui_click_captcha()
+
+    def execute_script(self, script: str, *args: Any) -> Any:
+        # 兼容极少数传入 _CdpElement 的调用(如 arguments[0].click() / scrollIntoView)
+        if args and any(isinstance(a, _CdpElement) for a in args):
+            el = args[0]
+            if isinstance(el, _CdpElement):
+                if "click()" in script:
+                    return self.execute_script(
+                        "var els=document.querySelectorAll(arguments[0]);"
+                        "if(els[arguments[1]]) els[arguments[1]].click();",
+                        el._selector,
+                        el._index,
+                    )
+                if "scrollIntoView" in script:
+                    return self.execute_script(
+                        "var els=document.querySelectorAll(arguments[0]);"
+                        "if(els[arguments[1]]) els[arguments[1]].scrollIntoView({block:'center'});",
+                        el._selector,
+                        el._index,
+                    )
+        if args:
+            payload = json.dumps(list(args), ensure_ascii=False)
+            wrapped = f"((...arguments) => {{\n{script}\n}})(...{payload})"
+        else:
+            wrapped = f"(() => {{\n{script}\n}})()"
+        return self._sb.evaluate(wrapped)
+
+    def find_elements(self, _by: Any, selector: str) -> list[_CdpElement]:
+        cnt = self.execute_script(
+            "return document.querySelectorAll(arguments[0]).length;", selector
+        )
+        n = int(cnt or 0)
+        return [_CdpElement(self, selector, i) for i in range(n)]
+
+    def find_element(self, _by: Any, selector: str) -> _CdpElement:
+        els = self.find_elements(_by, selector)
+        if not els:
+            raise LookupError(f"Element not found: {selector}")
+        return els[0]
+
+    def uc_click(self, selector: str) -> None:
+        self._sb.click(selector)
+
+    def save_screenshot(self, path: str) -> None:
+        self._sb.save_screenshot(str(path))
+
+    def quit(self) -> None:
+        # 先发 browser.close() 让 Linux 下的 Chrome 把持久化 Profile Cookies 完整刷盘
+        try:
+            import mycdp  # noqa: PLC0415
+            drv = getattr(self._sb.driver, "cdp_base", self._sb.driver)
+            self._sb.loop.run_until_complete(drv.connection.send(mycdp.browser.close()))
+            time.sleep(0.5)
+        except Exception:
+            pass
+        self._sb.quit()
+
+
+def _safe_navigate(
+    driver,
+    url: str,
+    logger,
+    *,
+    use_reconnect: bool = False,
+    reconnect_time: int = 3,
+) -> None:
+    """安全导航封装(v1.9.0):
+
+    - Pure CDP Mode(is_cdp_mode=True):始终走原生 sb.open(url),无 ChromeDriver 重连/弹窗问题。
+    - 旧 UC Mode:
+      · use_reconnect=True(首次开站 / CF 挑战页带新 clearance 敲门):走 uc_open_with_reconnect
+        (配合启动参数 --disable-popup-blocking,既断开 CDP 避检测又防 Chrome 158 杀进程)。
+      · use_reconnect=False(已过 CF 的站内跳转 /user/ / 签到复检):优先同标签 default_get。
+    """
+    try:
+        if getattr(driver, "is_cdp_mode", False):
+            driver.default_get(url)
+            return
+        if use_reconnect and callable(getattr(driver, "uc_open_with_reconnect", None)):
+            driver.uc_open_with_reconnect(url, reconnect_time=reconnect_time)
+            return
+        default_get = getattr(driver, "default_get", None)
+        if callable(default_get):
+            default_get(url)
+            return
+        raw_get = getattr(driver, "get", None)
+        if callable(raw_get):
+            raw_get(url)
+            return
+        uc_open = getattr(driver, "uc_open_with_reconnect", None)
+        if callable(uc_open):
+            uc_open(url, reconnect_time=reconnect_time)
+            return
+        raise RuntimeError("driver 缺少可用的导航方法(default_get/get/uc_open_with_reconnect)")
+    except Exception as exc:
+        if _is_driver_dead_exc(exc):
+            raise JmBrowserCrashed(
+                f"导航 {url} 时浏览器驱动已断开: {type(exc).__name__}: {exc}",
+                stage="navigate",
+            ) from exc
+        raise
+
+
+# ============================================================
+# 浏览器:Xvfb + Pure CDP(自动降级 UC),过 CF,保持存活
 # ============================================================
 @dataclass(frozen=True)
 class _CFPageState:
-    """一次 CF 页面快照。
-
-    ``cf_clearance`` 只说明浏览器 cookie jar 里存在同名 cookie,不说明服务端已经
-    接受它。是否通过必须以页面已离开挑战页为准。
-    """
+    """一次 CF 页面快照。页面离开挑战页是唯一通过判据;cf_clearance 仅作诊断与敲门信号。"""
 
     html: str
     title: str
     clearance: str | None
+    url: str = ""
+
+    @property
+    def browser_error(self) -> str | None:
+        return _is_browser_error_page(self.html, self.title, self.url)
+
+    @property
+    def origin_5xx(self) -> bool:
+        return _is_origin_5xx_page(self.html, self.title)
 
     @property
     def challenge(self) -> bool:
@@ -480,47 +929,80 @@ class _CFPageState:
         return _is_cf_blocked_page(self.html, self.title)
 
     @property
-    def transitional(self) -> bool:
-        """既没有挑战特征、又小得不像业务页 = 正在跳转的空壳,尚不能判定(v1.7.3)。
+    def verifying(self) -> bool:
+        """是否正处于 CF 自动转圈验证中(Verifying you are human),此时不宜急着重导航打断。"""
+        low = (self.html or "").lower()
+        return self.challenge and any(tok in low for tok in _CF_VERIFYING_TOKENS)
 
-        UC 导航/点击后有一瞬 ``page_source`` 是空文档或半截 HTML:没有 CF marker、
-        title 也为空,于是 ``not challenge`` 成立 —— 旧逻辑会当场宣布"CF 通过"并
-        立刻返回,一秒都不等,后续登录必然找不到 .login_submit。
-        真首页/真 /user/ 都 >100KB,这里给一个宽松下限,只把明显的空壳挡住。
-        """
-        return len(self.html or "") < _CF_MIN_REAL_PAGE_LEN and not self.blocked
+    @property
+    def transitional(self) -> bool:
+        return (
+            len(self.html or "") < _CF_MIN_REAL_PAGE_LEN
+            and not self.blocked
+            and not self.browser_error
+            and not self.origin_5xx
+        )
 
     @property
     def passed(self) -> bool:
-        return not self.challenge and not self.transitional
+        return (
+            not self.challenge
+            and not self.transitional
+            and not self.browser_error
+            and not self.origin_5xx
+        )
 
 
 def _get_cf_clearance(driver) -> str | None:
-    """返回当前页面域下非空的 cf_clearance;读取失败视为不存在。"""
+    """返回当前页面域下非空的 cf_clearance;读取失败视为不存在(驱动死亡时上抛)。"""
     try:
         for cookie in driver.get_cookies():
-            if cookie.get("name") == "cf_clearance" and cookie.get("value"):
-                return str(cookie["value"])
-    except Exception:
-        pass
+            name = cookie.get("name") if isinstance(cookie, dict) else getattr(cookie, "name", "")
+            val = cookie.get("value") if isinstance(cookie, dict) else getattr(cookie, "value", "")
+            if name == "cf_clearance" and val:
+                return str(val)
+    except Exception as exc:
+        if _is_driver_dead_exc(exc):
+            raise JmBrowserCrashed(
+                f"读取 cookie 时浏览器驱动已断开: {type(exc).__name__}: {exc}",
+                stage="read_cookies",
+            ) from exc
     return None
 
 
 def _read_cf_page_state(driver) -> _CFPageState:
     try:
         html = driver.page_source or ""
-    except Exception:
-        # UC 在断开/重连 CDP 的瞬间读 page_source 会抛异常。这不是失败,只是"此刻读不到":
-        # 交给 transitional 判定继续等下一次(旧版这里没保护,一次抖动就整轮判「浏览器过 CF 异常」)。
+    except Exception as exc:
+        if _is_driver_dead_exc(exc):
+            raise JmBrowserCrashed(
+                f"读取 page_source 时浏览器驱动已断开: {type(exc).__name__}: {exc}",
+                stage="read_page_source",
+            ) from exc
         html = ""
     try:
         title = driver.title or ""
-    except Exception:
+    except Exception as exc:
+        if _is_driver_dead_exc(exc):
+            raise JmBrowserCrashed(
+                f"读取 title 时浏览器驱动已断开: {type(exc).__name__}: {exc}",
+                stage="read_title",
+            ) from exc
         title = "?"
+    try:
+        url = getattr(driver, "current_url", "") or ""
+    except Exception as exc:
+        if _is_driver_dead_exc(exc):
+            raise JmBrowserCrashed(
+                f"读取 current_url 时浏览器驱动已断开: {type(exc).__name__}: {exc}",
+                stage="read_url",
+            ) from exc
+        url = ""
     return _CFPageState(
         html=html,
         title=title,
         clearance=_get_cf_clearance(driver),
+        url=url,
     )
 
 
@@ -531,29 +1013,43 @@ def _wait_for_cf_page_state(
     quiet_sec: int = 9,
     poll_interval: int = 3,
 ) -> _CFPageState:
-    """先**完全静默**等 quiet_sec,再低频轮询页面状态,直到离开挑战页/终态封锁/超时。
-
-    ⚠️ 时序契约(v1.7.3,真机回归 run #10 后确立,别再改回去):
-    UC 模式下每一次 ``page_source`` / ``title`` / ``get_cookies`` 都会重新附着 CDP
-    (Runtime.enable),而 CF 的 challenge-platform 正是拿这个特征识别自动化 ——
-    v1.6.5 已明确记录「CDP 重连打断 CF 自动跳转」。
-    v1.7.2 把 v1.6.6 里"点击后 9 秒静默"换成"每 1 秒读 html+title+cookies"
-    (同一等待窗口约 36 次 CDP 往返、静默时间 0),Turnstile 从此一次都没过通。
-    所以:点击后先安静把时间让给 CF 自己跳转,静默期内**绝不碰 driver**;
-    之后也只低频轮询(默认 3 秒一次),不再每秒探页面。
-    """
+    """先完全静默等 quiet_sec(零 driver 调用),再低频轮询页面状态,直到通过/封锁/错误/超时。"""
     quiet = max(0, min(int(quiet_sec), int(wait_sec)))
     if quiet:
-        time.sleep(quiet)  # 静默窗口:不做任何 driver 调用,避免打断 CF 自动跳转
+        time.sleep(quiet)
     state = _read_cf_page_state(driver)
     remaining = max(0, int(wait_sec) - quiet)
     step = max(1, int(poll_interval))
-    while remaining > 0 and not (state.passed or state.blocked):
+    while remaining > 0 and not (
+        state.passed or state.blocked or state.browser_error or state.origin_5xx
+    ):
         nap = min(step, remaining)
         time.sleep(nap)
         remaining -= nap
         state = _read_cf_page_state(driver)
     return state
+
+
+def _raise_if_non_cf_terminal(state: _CFPageState, *, proxy: str | None = None) -> None:
+    """将浏览器网络错误页 / 源站 5xx 从 CF 挑战流程中及时分流,绝不误报为 CF 拦截。"""
+    if state.browser_error:
+        err_code = state.browser_error
+        if proxy:
+            raise JmProxyError(
+                f"经代理访问首页渲染为 Chrome 网络错误页({err_code}, url={state.url!r} title={state.title!r})",
+                stage="open_pass_cf",
+                browser_error=err_code,
+            )
+        raise JmNetworkError(
+            f"访问首页渲染为 Chrome 网络错误页({err_code}, url={state.url!r} title={state.title!r})",
+            stage="open_pass_cf",
+            browser_error=err_code,
+        )
+    if state.origin_5xx:
+        raise JmNetworkError(
+            f"JM 源站返回 5xx 临时错误页(title={state.title!r} page_len={len(state.html)}),非 IP 被 CF 封锁",
+            stage="origin_5xx",
+        )
 
 
 def _solve_cf_challenge(
@@ -564,66 +1060,66 @@ def _solve_cf_challenge(
     max_clearance_navigations: int = 3,
     post_click_wait_sec: int = 12,
     post_reload_wait_sec: int = 8,
+    proxy: str | None = None,
 ) -> _CFPageState:
-    """点击 Turnstile / 带 clearance 导航,直到**页面**离开挑战页。
-
-    三条契约,少一条真机就过不了(每条都是一次真机事故换来的):
-
-    契约一(v1.7.2):**cookie 存在永远不直接返回成功。** CF 可能留下旧值、发出尚未被当前
-    请求接受的值,或在 UC 重连后再次要求交互;页面状态才是唯一事实源。
-
-    契约二(v1.7.3):**点击后必须静默等待**(见 _wait_for_cf_page_state)。期间零 driver
-    调用,否则 CDP 反复附着会让 Turnstile 判定失败。
-
-    契约三(v1.7.4,真机 run 12 教训):**拿到"新发"的 cf_clearance 时,立刻带着它导航首页,
-    不要再点。** clearance 是 CF 在挑战**通过后**才下发的凭证 —— 到手即说明服务端已认;
-    页面还卡在 "Just a moment" 只是因为最后那一跳由挑战页自己的 JS 完成,而 UC 反检测的
-    CDP 断开重连恰好打断了它(v1.6.5 已记录)。此时 cookie jar 是好的、页面是坏的,正解是
-    自己走这一跳(v1.1.0/v1.6.5/v1.6.6 的制胜动作,run 122 靠它成功)。
-    v1.7.3 为了纠正 v1.7.2 的"cookie 存在就 reload"而**禁掉了点击之间的一切导航**,
-    结果 run 12 连拿 7 张新凭证却一张都没用,9 次点击全废(见 08:02-08:04 日志)。
-    所以按**凭证是否新发**分流,而不是一刀切:
-      · 新发 clearance + 仍在挑战页 → 带它导航首页(每个值只用一次,用过即入 used)
-      · 无 clearance / 与上次同值(陈旧)→ 这次点击没被接受 → 再点一次
-      · 页面已离开挑战页 → 通过
-    "每个值只用一次"是防 v1.7.2 空转的关键:一个值没能把我们送进门,就不再拿它试第二次。
-
-    预算(别随手放大,Turnstile 点击次数会消耗出口 IP 信任分):最坏 4 次点击 × 12s +
-    3 次导航 × 8s ≈ 72s,加首页 15s 初始评估 ≈ 87s。
-    """
+    """点击 Turnstile / 带新发 clearance 导航,直到页面真正离开挑战页。"""
+    is_cdp = bool(getattr(driver, "is_cdp_mode", False))
 
     def _renavigate(reason: str) -> _CFPageState:
-        """带当前 cookie 主动导航首页;终态封锁页直接抛,其余返回导航后的页面状态。"""
         logger.info(reason)
         try:
-            driver.uc_open_with_reconnect(HOME_URL, reconnect_time=4)
+            # Pure CDP Mode 用 sb.open();老 UC Mode 在 CF 挑战页敲门用 use_reconnect=True 避开 CDP 附着态检测
+            _safe_navigate(
+                driver,
+                HOME_URL,
+                logger,
+                use_reconnect=(not is_cdp),
+                reconnect_time=4,
+            )
             st = _wait_for_cf_page_state(driver, post_reload_wait_sec)
+        except JmBrowserCrashed:
+            raise
         except Exception as exc:
+            if _is_driver_dead_exc(exc):
+                raise JmBrowserCrashed(
+                    f"带 clearance 重新导航时浏览器驱动已断开: {type(exc).__name__}: {exc}",
+                    stage="open_pass_cf",
+                ) from exc
             logger.warning(f"重新导航异常(回到点击流程): {type(exc).__name__}: {exc}")
             st = _read_cf_page_state(driver)
+        _raise_if_non_cf_terminal(st, proxy=proxy)
         if st.blocked:
             raise JmCloudflareBlocked(
                 f"重新导航后进入 CF 终态封锁页(title={st.title!r} page_len={len(st.html)})",
                 stage="open_pass_cf",
+                terminal_blocked=True,
             )
         return st
 
     state = _read_cf_page_state(driver)
+    _raise_if_non_cf_terminal(state, proxy=proxy)
     if state.blocked:
         raise JmCloudflareBlocked(
             f"进入 CF 终态封锁页(title={state.title!r} page_len={len(state.html)})",
             stage="open_pass_cf",
+            terminal_blocked=True,
         )
     if state.passed:
         return state
 
     clicks = 0
     navs = 0
-    used: set[str] = set()  # 已经"拿去敲过门"的 clearance 值,不再重复使用
+    used: set[str] = set()
+    had_fresh_clearance = False
 
-    # 每步二选一:有未用过的新凭证就去敲门,否则点一次。步数上限纯属防御。
+    # v1.9.0: 持久化 Profile 可能残留上次过期的 cf_clearance;若首次进站已带着它却仍在挑战页,
+    # 先标记为已用旧值,防止拿昨天过期的凭证白跑一次重导航。
+    if state.clearance and state.challenge:
+        used.add(state.clearance)
+        logger.info("检测到进站前已有残留 cf_clearance 但页面仍在挑战页,标为旧值待重新获取")
+
     for _ in range(max_click_attempts + max_clearance_navigations + 2):
-        # ① 手上有未用过的 clearance → 立刻带它进首页(契约三)
+        # ① 手上有未用过的新发 clearance → 先确认非正在转圈,再带它敲门
         if (
             state.clearance
             and state.clearance not in used
@@ -633,8 +1129,7 @@ def _solve_cf_challenge(
             navs += 1
             state = _renavigate(
                 f"拿到未使用过的 cf_clearance(第 {navs}/{max_clearance_navigations} 次),"
-                f"页面仍={state.title!r} len={len(state.html)} → 挑战已通过,"
-                "带着它主动导航首页补上被 CDP 重连打断的最后一跳..."
+                f"页面仍={state.title!r} len={len(state.html)} → 带它重新导航首页补上最后一跳..."
             )
             if state.passed:
                 logger.info(
@@ -661,22 +1156,51 @@ def _solve_cf_challenge(
         try:
             driver.uc_gui_click_captcha()
         except Exception as exc:
+            if _is_driver_dead_exc(exc):
+                raise JmBrowserCrashed(
+                    f"第 {clicks} 次 Turnstile 点击时浏览器驱动已断开: {type(exc).__name__}: {exc}",
+                    stage="open_pass_cf",
+                ) from exc
             logger.warning(
                 f"第 {clicks} 次 Turnstile 点击调用异常(继续观察页面): "
                 f"{type(exc).__name__}: {exc}"
             )
 
-        # 点击后静默等待,期间不碰 driver(契约二)
         state = _wait_for_cf_page_state(driver, post_click_wait_sec)
+        _raise_if_non_cf_terminal(state, proxy=proxy)
         if state.blocked:
             raise JmCloudflareBlocked(
                 f"点击后进入 CF 终态封锁页(title={state.title!r} page_len={len(state.html)})",
                 stage="open_pass_cf",
+                terminal_blocked=True,
             )
         if state.passed:
             logger.info(f"✓ 第 {clicks} 次点击后页面已直接离开 CF 挑战页")
             return state
+
+        # v1.9.0: 若页面刚拿到新 clearance 且还在 "Verifying you are human" 转圈,额外静默 6s 看能否自己跳进首页
+        if (
+            state.clearance
+            and state.clearance not in used
+            and state.verifying
+            and post_click_wait_sec >= 6
+        ):
+            logger.info("页面已获新 cf_clearance 且仍在转圈验证,额外静默 6 秒等待自动跳转...")
+            time.sleep(6)
+            state = _read_cf_page_state(driver)
+            _raise_if_non_cf_terminal(state, proxy=proxy)
+            if state.blocked:
+                raise JmCloudflareBlocked(
+                    f"转圈等待后进入 CF 终态封锁页(title={state.title!r} page_len={len(state.html)})",
+                    stage="open_pass_cf",
+                    terminal_blocked=True,
+                )
+            if state.passed:
+                logger.info(f"✓ 第 {clicks} 次点击后静默等待自动离开 CF 挑战页")
+                return state
+
         if state.clearance and state.clearance not in used:
+            had_fresh_clearance = True
             logger.info(
                 f"第 {clicks} 次点击拿到**新发**的 cf_clearance(页面仍={state.title!r} "
                 f"len={len(state.html)})→ 下一步带它导航首页,不再点击。"
@@ -691,80 +1215,156 @@ def _solve_cf_challenge(
                 f"第 {clicks} 次点击后页面仍是 CF 挑战页且未拿到 cf_clearance,继续点击。"
             )
 
+    zero_clearance = (not had_fresh_clearance) and (not state.clearance)
     raise JmCloudflareBlocked(
         f"共 {clicks} 次点击 + {navs} 次带 clearance 导航后仍停在 CF 挑战页"
         f"(title={state.title!r} page_len={len(state.html)} "
-        f"cf_clearance_cookie={'有但均未获放行' if state.clearance else '始终未下发'})",
+        f"cf_clearance_cookie={'有但均未获放行' if (state.clearance or had_fresh_clearance) else '始终未下发'})",
         stage="open_pass_cf",
+        clicks=clicks,
+        navs=navs,
+        zero_clearance=zero_clearance,
     )
 
+
 def _log_click_capability(logger) -> None:
-    """开浏览器前自检"能不能真的点下去",把不可点的原因写进日志(v1.7.3)。
-
-    uc_gui_click_captcha() 是靠 pyautogui 在 Xvfb 上做真实鼠标点击的。若 pyautogui 不可用
-    (PEP 668 节点装不上 / 缺 tkinter / 没有 DISPLAY),点击会次次抛异常,日志表现是
-    "点了 N 次但一次都没过" —— 与"IP 被 CF 循环挑战"长得一模一样,极易误判。
-    这里提前把二者区分开:自检失败就是环境问题,与出口 IP 无关。
-
-    ⚠️ 本函数被 _open_browser_pass_cf 调用。2026-08-19 曾因批量替换 _solve_cf_challenge
-    时区间取到 _open_browser_pass_cf 为止,把夹在中间的本函数一起删掉 → 真机 NameError。
-    py_compile 查不出这类错(NameError 是运行时的),已加 AST 测试兜底。
-    """
     display = os.environ.get("DISPLAY") or "(未设置)"
     try:
-        import pyautogui  # noqa: PLC0415
+        import pyautogui  # noqa: F401, PLC0415
         logger.info(
             f"点击能力自检 OK:DISPLAY={display},pyautogui 可用(可真实点击 Turnstile)"
         )
     except Exception as exc:
         logger.error(
             f"点击能力自检失败:DISPLAY={display},pyautogui 不可用"
-            f"({type(exc).__name__}: {exc})。uc_gui_click_captcha 靠它在 Xvfb 上做真实鼠标点击,"
-            "此时每次点击都会失败 —— 这是**环境问题,与出口 IP 无关**,"
-            "别误判成「IP 被 CF 循环挑战」。请确认 python3-tk / python3-xlib 已装(本脚本会自动装)。"
+            f"({type(exc).__name__}: {exc})。Turnstile 真实点击兜底将受限 —— 这是**环境问题,与出口 IP 无关**,"
+            "请确认 python3-tk / python3-xlib 已装。"
         )
 
 
-def _open_browser_pass_cf(logger, context, proxy: str | None = None):
-    """打开 Xvfb + Chrome UC,导航首页过 CF Turnstile,返回 (driver, vdisplay)。失败 raise。"""
-    from xvfbwrapper import Xvfb
-    from seleniumbase import Driver
+def _launch_cdp_driver(
+    logger,
+    proxy: str | None,
+    profile_dir: str | None,
+    browser_timezone: str,
+) -> _CdpDriverAdapter:
+    """启动 SeleniumBase Pure CDP Mode (sb_cdp.Chrome) 并返回统一适配器。"""
+    from seleniumbase import sb_cdp  # noqa: PLC0415
 
-    logger.info("启动 Xvfb 虚拟显示器(无头服务器靠它给 UC 一个真实屏幕)...")
+    cdp_kwargs: dict[str, Any] = {
+        "headed": True,
+        "lang": "en-US,en;q=0.9",
+    }
+    if proxy:
+        cdp_kwargs["proxy"] = proxy
+    if profile_dir:
+        cdp_kwargs["user_data_dir"] = profile_dir
+    if browser_timezone:
+        cdp_kwargs["tzone"] = browser_timezone
+    logger.info(
+        f"启动 Chrome Pure CDP(sb_cdp, proxy={proxy or '直连'}, "
+        f"profile={'持久化' if profile_dir else '临时'}, tz={browser_timezone or '系统默认'})..."
+    )
+    sb = sb_cdp.Chrome(HOME_URL, **cdp_kwargs)
+    return _CdpDriverAdapter(sb, logger)
+
+
+def _launch_uc_driver(
+    logger,
+    proxy: str | None,
+    profile_dir: str | None,
+    browser_timezone: str,
+) -> Any:
+    """启动传统 SeleniumBase UC Mode (Driver(uc=True)) 作为兜底引擎。"""
+    from seleniumbase import Driver  # noqa: PLC0415
+
+    if browser_timezone:
+        os.environ["TZ"] = browser_timezone
+    driver_kwargs: dict[str, Any] = {
+        "uc": True,
+        "headless": False,
+        "chromium_arg": "--disable-popup-blocking",
+    }
+    if proxy:
+        driver_kwargs["proxy"] = proxy
+    if profile_dir:
+        driver_kwargs["user_data_dir"] = profile_dir
+    logger.info(
+        f"启动 Chrome UC(Driver, proxy={proxy or '直连'}, "
+        f"profile={'持久化' if profile_dir else '临时'}, tz={browser_timezone or '系统默认'})..."
+    )
+    driver = Driver(**driver_kwargs)
+    logger.info(f"导航首页过 CF: {HOME_URL}")
+    _safe_navigate(driver, HOME_URL, logger, use_reconnect=True, reconnect_time=4)
+    return driver
+
+
+def _open_browser_pass_cf(
+    logger,
+    context,
+    proxy: str | None = None,
+    *,
+    engine: str = "auto",
+    persist_profile: bool = True,
+    browser_timezone: str = "",
+):
+    """打开 Xvfb + Pure CDP(或降级 UC),导航首页过 CF Turnstile,返回 (driver, vdisplay)。"""
+    from xvfbwrapper import Xvfb
+
+    if proxy:
+        _preflight_proxy(proxy, logger)
+
+    profile_dir = _prepare_profile_dir(context, persist_profile, logger)
+
+    logger.info("启动 Xvfb 虚拟显示器(无头服务器靠它给浏览器一个真实屏幕)...")
     vdisplay = Xvfb(width=1280, height=800)
     vdisplay.start()
     os.environ["DISPLAY"] = f":{vdisplay.new_display}"
     _log_click_capability(logger)
 
-    driver_kwargs: dict[str, Any] = {"uc": True, "headless": False}
-    if proxy:
-        driver_kwargs["proxy"] = proxy
-        logger.info(f"启动 Chrome UC(走代理 {proxy})...")
-    else:
-        logger.info("启动 Chrome UC...")
-    driver = Driver(**driver_kwargs)
+    eng = (engine or "auto").strip().lower()
+    driver = None
+    used_engine = "uc"
     try:
-        logger.info(f"导航首页过 CF: {HOME_URL}")
-        driver.uc_open_with_reconnect(HOME_URL, reconnect_time=4)
+        if eng in ("auto", "cdp"):
+            try:
+                driver = _launch_cdp_driver(logger, proxy, profile_dir, browser_timezone)
+                used_engine = "cdp"
+            except Exception as exc:
+                if eng == "cdp":
+                    raise
+                logger.warning(
+                    f"Pure CDP 启动失败({type(exc).__name__}: {exc}),自动降级为 UC Mode..."
+                )
+                driver = _launch_uc_driver(logger, proxy, profile_dir, browser_timezone)
+                used_engine = "uc"
+        else:
+            driver = _launch_uc_driver(logger, proxy, profile_dir, browser_timezone)
+            used_engine = "uc"
 
-        logger.info("等待 CF 后台完成初始评估(15 秒)...")
-        time.sleep(15)
-        state = _solve_cf_challenge(driver, logger)
+        init_wait = 12 if used_engine == "cdp" else 15
+        logger.info(f"等待 CF 后台完成初始评估({init_wait} 秒, engine={used_engine})...")
+        time.sleep(init_wait)
+        state = _solve_cf_challenge(driver, logger, proxy=proxy)
         logger.info(
-            f"✓ CF 通过(页面已离开挑战页,cf_clearance cookie="
+            f"✓ CF 通过(engine={used_engine},页面已离开挑战页,cf_clearance cookie="
             f"{'存在' if state.clearance else '不存在'} title={state.title!r} "
             f"page_len={len(state.html)}),浏览器保持存活"
         )
         try:
-            logger.info(f"UA: {driver.execute_script('return navigator.userAgent')[:60]}...")
+            ua = driver.execute_script("return navigator.userAgent")
+            if ua:
+                logger.info(f"UA: {str(ua)[:65]}...")
         except Exception:
             pass
         return driver, vdisplay
     except Exception as exc:
         _try_save_error_screenshot(driver, context, logger)
         _quit_browser(driver, vdisplay)
-        if isinstance(exc, JmCloudflareBlocked):
+        if isinstance(exc, (JmCloudflareBlocked, JmProxyError, JmBrowserCrashed, JmNetworkError)):
             raise
+        if _is_driver_dead_exc(exc):
+            raise JmBrowserCrashed(f"过 CF 阶段浏览器驱动崩溃: {type(exc).__name__}: {exc}") from exc
         logger.error(f"浏览器过 CF 异常: {exc}")
         raise JmCloudflareBlocked(f"浏览器过 CF 异常: {exc}") from exc
 
@@ -797,35 +1397,34 @@ def _try_save_error_screenshot(driver, context, logger) -> None:
 def _is_cf_challenge_page(html: str, title: str = "") -> bool:
     """判断是否停在 CF 挑战/拦截页(而非真实业务页)。
 
-    ⚠️ 关键:CF 的 ``challenge-platform`` 脚本会注入到**所有**经其代理的页面(含正常真首页),
-    绝不能拿它当判据,否则 537KB 真首页也会被误判为挑战页(v1.6.2 踩过这个坑)。
-    改用 title 强特征 + 页面体积守卫:真首页通常 >100KB 且 title 是业务标题;
-    挑战/拦截页通常 <30KB 且 title 是 CF 文案(Just a moment / Attention Required)。
+    v1.9.0: 体积守卫从 30KB 扩至 80KB(实测挑战页已涨至 ~45KB,真首页 >500KB),
+    并补全繁体中文与德语等常见本地化 CF title。
     """
     low = (html or "").lower()
     t = (title or "").lower()
     n = len(low)
-    # 1) title 命中 CF 文案(真实业务页 title 绝不会是这些)
-    if any(k in t for k in ("just a moment", "attention required", "access denied", "请稍候", "请稍后")):
+    if _is_origin_5xx_page(html, title):
+        return False
+    if any(k in t for k in _CF_CHALLENGE_TITLES):
         return True
-    # 2) 明确封锁文案(强特异,真首页不含)
     if any(k in low for k in (
         "sorry, you have been blocked", "you have been blocked by",
         "error 1020", "cf-error-details",
     )):
         return True
-    # 3) 小页面 + 挑战标志(真首页 >100KB;挑战/拦截页通常 <30KB,体积守卫防误伤真首页)
-    if n < 30000 and any(k in low for k in (
+    if n < _CF_MAX_CHALLENGE_PAGE_LEN and any(k in low for k in (
         "just a moment", "cf-browser-verification", "turnstile",
         "cf_chl_opt", "challenge-platform", "/cdn-cgi/challenge",
+        "verifying you are human", "performing security verification",
     )):
         return True
     return False
 
 
 def _is_cf_blocked_page(html: str, title: str = "") -> bool:
-    """终态封锁页(出口 IP 被挡,等也不会自己跳转):Attention Required / blocked / 1020。
-    与 _is_cf_challenge_page 的区别:'Just a moment' 是会跳转的过渡/JS 挑战,不算终态。"""
+    """终态封锁页(出口 IP 被挡,等也不会自己跳转):Attention Required / blocked / 1020。"""
+    if _is_origin_5xx_page(html, title):
+        return False
     low = (html or "").lower()
     t = (title or "").lower()
     return (
@@ -837,17 +1436,46 @@ def _is_cf_blocked_page(html: str, title: str = "") -> bool:
 
 
 # ============================================================
-# 真实点击 helper(尽量 CDP 断开模拟真人;退化为普通点击)
+# 真实点击 helper(不可见元素秒切 JS click,可见元素真实点击→兜底)
 # ============================================================
-def _genuine_click(driver, selector: str, label: str, logger) -> bool:
-    """优先 uc_click(模拟真人)→ 普通 click → JS click 兜底。返回是否点击成功。
+def _is_selector_visible(driver, selector: str) -> bool | None:
+    """用轻量 JS 判断元素是否可见。若 driver 无法执行该探测返回 None(按旧流程走)。"""
+    try:
+        res = driver.execute_script(
+            "var el=document.querySelector(arguments[0]);"
+            "if(!el) return null;"
+            "var cs=window.getComputedStyle ? window.getComputedStyle(el) : null;"
+            "if(cs && (cs.display==='none' || cs.visibility==='hidden' || cs.opacity==='0')) return false;"
+            "return !!(el.offsetWidth || el.offsetHeight || (el.getClientRects && el.getClientRects().length));",
+            selector,
+        )
+        if isinstance(res, bool):
+            return res
+    except Exception:
+        pass
+    return None
 
-    登录/签到按钮常在 modal 里、可能不可见(modal 未正常弹出),uc_click/普通 click 都要求可见;
-    JS click 绕过可见性直接触发元素 click handler → 页面原生 $.post。这是登录/签到步骤(非过 CF),
-    请求仍由真浏览器上下文发出(带 cf_clearance+cookie),不需要真人鼠标轨迹。
-    """
-    from selenium.webdriver.common.by import By
-    # 1) SeleniumBase UC 的 uc_click(最接近真人)
+
+def _genuine_click(driver, selector: str, label: str, logger) -> bool:
+    """元素不可见时直接 JS click(省去 uc_click 7 秒无效等待);可见或无法判定时三层兜底。"""
+    # 0) 快速可见性探测:JM 的 modal 按钮常在不可见状态,旧逻辑每次白卡 7s 后必走 JS click
+    vis = _is_selector_visible(driver, selector)
+    if vis is False:
+        try:
+            clicked = driver.execute_script(
+                "var el=document.querySelector(arguments[0]);"
+                "if(!el) return false;"
+                "el.click();"
+                "return true;",
+                selector,
+            )
+            if clicked:
+                logger.info(f"✓ JS click [{label}] ({selector})(元素不可见,跳过等待直接触发 handler)")
+                return True
+        except Exception as exc:
+            logger.warning(f"直连 JS click [{label}] 异常({type(exc).__name__}),回退常规点击链")
+
+    # 1) 真实点击(uc_click / CDP click)
     uc_click = getattr(driver, "uc_click", None)
     if callable(uc_click):
         try:
@@ -856,9 +1484,16 @@ def _genuine_click(driver, selector: str, label: str, logger) -> bool:
             return True
         except Exception as exc:
             logger.warning(f"uc_click [{label}] 失败({type(exc).__name__}),尝试普通点击")
-    # 2) 普通 WebDriver 点击(需元素可见可交互)
+
+    # 2) 普通 WebDriver / 适配器元素点击
     try:
-        el = driver.find_element(By.CSS_SELECTOR, selector)
+        from selenium.webdriver.common.by import By
+        by_css = By.CSS_SELECTOR
+    except Exception:
+        by_css = "css selector"
+
+    try:
+        el = driver.find_element(by_css, selector)
         try:
             driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
         except Exception:
@@ -868,9 +1503,10 @@ def _genuine_click(driver, selector: str, label: str, logger) -> bool:
         return True
     except Exception as exc:
         logger.warning(f"普通 click [{label}] 失败({type(exc).__name__}),尝试 JS click 兜底")
-    # 3) JS click 兜底:绕过可见性,直接触发元素 click handler → 页面原生 $.post
+
+    # 3) JS click 兜底
     try:
-        el = driver.find_element(By.CSS_SELECTOR, selector)
+        el = driver.find_element(by_css, selector)
         driver.execute_script("arguments[0].click();", el)
         logger.info(f"✓ JS click [{label}] ({selector})(绕过可见性触发 handler)")
         return True
@@ -880,7 +1516,6 @@ def _genuine_click(driver, selector: str, label: str, logger) -> bool:
 
 
 def _js_show_modal(driver, selector: str, logger) -> None:
-    """用页面自带 jQuery+Bootstrap 显示模态框(仅展示 UI,非敏感请求)。"""
     try:
         driver.execute_script(
             "if(window.jQuery){jQuery(arguments[0]).modal('show');}", selector
@@ -906,7 +1541,6 @@ _JS_DISMISS_OVERLAYS = (
 
 
 def _dismiss_overlays(driver, logger, preserve_selector: str | None = None) -> None:
-    """隐藏可能遮挡真实点击的广告/浮层; preserve_selector 指定的目标 modal 不动。"""
     try:
         result = driver.execute_script(_JS_DISMISS_OVERLAYS, preserve_selector)
         hidden = result.get("hidden") if isinstance(result, dict) else result
@@ -917,23 +1551,103 @@ def _dismiss_overlays(driver, logger, preserve_selector: str | None = None) -> N
 
 
 # ============================================================
-# 登录(真浏览器:填表单 + 真实点击触发页面原生 $.post('/login'))
+# 登录态探测与账密登录(v1.9.0: 持久化会话复用 + 真实等待登录完成 + 精准判错)
 # ============================================================
 def _wait_present(driver, selector: str, timeout: int, logger) -> bool:
-    """轮询等待某 CSS 选择器出现在 DOM(find_elements 不抛异常)。"""
-    from selenium.webdriver.common.by import By
+    try:
+        from selenium.webdriver.common.by import By
+        by_css = By.CSS_SELECTOR
+    except Exception:
+        by_css = "css selector"
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         try:
-            if driver.find_elements(By.CSS_SELECTOR, selector):
+            if driver.find_elements(by_css, selector):
                 return True
-        except Exception:
-            pass
+        except Exception as exc:
+            if _is_driver_dead_exc(exc):
+                raise JmBrowserCrashed(f"等待 {selector} 时驱动已断开: {exc}") from exc
         time.sleep(1.0)
     return False
 
 
-# 诊断:列出页面关键登录元素 + jQuery/标题等(找不到登录框时输出,便于真机定位)
+def _snapshot_auth_cookies(driver) -> dict[str, str]:
+    """读取与登录态相关的 Cookie 快照(remember/remember_id/yuo1/AVS)。"""
+    snap: dict[str, str] = {}
+    try:
+        for c in driver.get_cookies():
+            name = c.get("name") if isinstance(c, dict) else getattr(c, "name", "")
+            val = c.get("value") if isinstance(c, dict) else getattr(c, "value", "")
+            if name in (*_AUTH_COOKIE_NAMES, "AVS") and val:
+                snap[str(name)] = str(val)
+    except Exception as exc:
+        if _is_driver_dead_exc(exc):
+            raise JmBrowserCrashed(f"读取登录 Cookie 时驱动已断开: {exc}") from exc
+    return snap
+
+
+def _detect_credential_error_text(html: str, driver=None) -> str | None:
+    """检测登录弹窗或提示条是否明确给出账密错误文案。返回命中片段或 None。"""
+    # 先尝试直接读 #login-modal 和常见提示容器的纯文本,避免误扫整页脚本
+    texts: list[str] = []
+    if driver is not None:
+        try:
+            modal_txt = driver.execute_script(
+                "var parts=[];"
+                "['#login-modal','.alert-danger','.alert-warning','.swal2-html-container','.toast-message']"
+                ".forEach(function(sel){document.querySelectorAll(sel).forEach(function(el){"
+                "var t=(el.innerText||'').trim(); if(t) parts.push(t);});});"
+                "return parts.join(' | ');"
+            )
+            if modal_txt:
+                texts.append(str(modal_txt))
+        except Exception:
+            pass
+    if html:
+        # 仅在没有读取到可见弹窗文本时检查较短错误片段,避免扫描 550KB 全页误报
+        if not texts and len(html) < 40000:
+            texts.append(html)
+    joined = " ".join(texts).lower()
+    for tok in _CREDENTIAL_ERROR_TOKENS:
+        if tok.lower() in joined:
+            return tok
+    return None
+
+
+def _try_reuse_existing_session(driver, logger) -> str | None:
+    """持久化 Profile 复用检查(v1.9.0):若已处于 180 天登录态,返回 daily_id 免登录直奔签到。"""
+    try:
+        html = driver.page_source or ""
+    except Exception:
+        html = ""
+    m = re.search(r'data-dailyid=["\'](\d+)["\']', html)
+    if m:
+        logger.info(f"✓ 持久化会话命中:首页已处于登录态(data-dailyid={m.group(1)}),跳过账密登录!")
+        return m.group(1)
+
+    auth_cookies = _snapshot_auth_cookies(driver)
+    has_remember = any(k in auth_cookies for k in _AUTH_COOKIE_NAMES)
+    if not has_remember:
+        return None
+
+    logger.info(
+        f"检测到持久化登录 Cookie({[k for k in _AUTH_COOKIE_NAMES if k in auth_cookies]}),"
+        "试探 /user/ 确认会话是否仍有效..."
+    )
+    try:
+        daily_id = _goto_user_and_get_daily_id(driver, logger, recheck_on_missing=False)
+        logger.info(f"✓ 持久化会话有效(/user/ data-dailyid={daily_id}),跳过账密登录!")
+        return daily_id
+    except JmUserPageUnavailable:
+        logger.info("持久化会话试探时 /user/ 5xx,交由正常登录/保底流程处理")
+        return None
+    except JmLoginFailed:
+        logger.info("持久化登录 Cookie 已失效,回到首页执行正常账密登录...")
+        _safe_navigate(driver, HOME_URL, logger, use_reconnect=False, reconnect_time=3)
+        time.sleep(2.0)
+        return None
+
+
 _JS_LOGIN_DIAG = (
     "var a=[];"
     "document.querySelectorAll(\"input[name='username'],input[name='password'],.login_submit\")"
@@ -963,12 +1677,12 @@ def _log_login_diag(driver, logger) -> None:
     )
     try:
         info = driver.execute_script(_JS_LOGIN_DIAG)
-        logger.warning(f"[诊断] jQuery={info.get('jq')} 关键元素数={info.get('cnt')} els={info.get('els')}")
+        if isinstance(info, dict):
+            logger.warning(f"[诊断] jQuery={info.get('jq')} 关键元素数={info.get('cnt')} els={info.get('els')}")
     except Exception as exc:
         logger.warning(f"[诊断] 执行元素探测异常: {exc}")
 
 
-# JS:定位 .login_submit 所在 form,设其 username/password/remember(不依赖元素可见,最稳)
 _JS_FILL_LOGIN = (
     "var btn=document.querySelector(arguments[0]);"
     "if(!btn){return 'NO_SUBMIT_BTN';}"
@@ -983,32 +1697,111 @@ _JS_FILL_LOGIN = (
 )
 
 
-def _genuine_login(driver, username: str, password: str, logger) -> None:
-    """真浏览器账密登录:等登录按钮出现 → JS 填表(定位按钮所在 form)→ 真实点击触发页面原生 $.post('/login')。"""
-    # 1) 等登录提交按钮出现(过 CF 后真首页可能还没加载完;走慢代理时大页面更易加载不全)
-    if not _wait_present(driver, SEL_LOGIN_SUBMIT, 12, logger):
-        logger.info("首页暂未见登录按钮,重新导航首页(并重新过一次 CF)后再等...")
+def _wait_for_login_completion(
+    driver,
+    before_cookies: dict[str, str],
+    logger,
+    *,
+    timeout_sec: int = 20,
+) -> bool:
+    """轮询等待 $.post('/login') 真正落袋(v1.9.0,取代旧版盲睡 5s 掐断在途请求)。
+
+    返回 True 表示已观测到登录态生效信号(新登录 Cookie / AVS 刷新 / 页面含 data-dailyid);
+    若弹窗明确报账密错误立即抛 JmLoginFailed(explicit_cred_error=True);
+    超时返回 False(由后续 /user/ 导航做最终核实)。
+    """
+    deadline = time.monotonic() + max(1, int(timeout_sec))
+    time.sleep(2.0)  # 先给 $.post('/login') 基础 RTT 时间
+    while True:
+        # 1) 先查是否明确弹出账密错误提示
+        cred_err = _detect_credential_error_text("", driver=driver)
+        if cred_err:
+            raise JmLoginFailed(
+                f"登录弹窗提示凭证错误(命中={cred_err!r})",
+                stage="login_response",
+                explicit_cred_error=True,
+            )
+
+        # 2) 检查 Cookie 变化(新增 remember/remember_id/yuo1 或 AVS 刷新)
+        now_cookies = _snapshot_auth_cookies(driver)
+        new_remember = [
+            k for k in _AUTH_COOKIE_NAMES
+            if k in now_cookies and now_cookies.get(k) != before_cookies.get(k)
+        ]
+        avs_changed = (
+            "AVS" in now_cookies
+            and before_cookies.get("AVS") is not None
+            and now_cookies.get("AVS") != before_cookies.get("AVS")
+        )
+        if new_remember or avs_changed:
+            logger.info(
+                f"✓ 检测到登录 Cookie 写入(new_remember={new_remember}, avs_changed={avs_changed}),"
+                "等待 1.5s 让页面状态稳定..."
+            )
+            time.sleep(1.5)
+            return True
+
+        # 3) 检查页面 DOM 是否已刷新出 data-dailyid
         try:
-            driver.uc_open_with_reconnect(HOME_URL, reconnect_time=4)
+            has_daily = driver.execute_script(
+                "return !!document.querySelector('[data-dailyid]');"
+            )
+            if has_daily:
+                logger.info("✓ 检测到页面已出现 data-dailyid(登录跳转完成)")
+                time.sleep(1.0)
+                return True
+        except Exception as exc:
+            if _is_driver_dead_exc(exc):
+                raise JmBrowserCrashed(f"等待登录完成时驱动已断开: {exc}") from exc
+
+        if time.monotonic() >= deadline:
+            logger.warning(
+                f"等待登录完成超时({timeout_sec}s 未观测到 Cookie/DOM 变化),继续导航 /user/ 核实..."
+            )
+            return False
+        time.sleep(1.0)
+
+
+def _genuine_login(driver, username: str, password: str, logger) -> None:
+    """真浏览器账密登录:等登录按钮出现 → JS 填表 → 点击触发 $.post('/login') → 轮询等落袋。"""
+    if not _wait_present(driver, SEL_LOGIN_SUBMIT, 12, logger):
+        logger.info("首页暂未见登录按钮,同标签页重新导航首页后再等...")
+        try:
+            _safe_navigate(driver, HOME_URL, logger, use_reconnect=False, reconnect_time=4)
             time.sleep(3.0)
-            try:  # 重导航可能再次触发 CF,补一次 Turnstile 点击(无挑战时无副作用)
+            try:
                 driver.uc_gui_click_captcha()
-            except Exception:
-                pass
+            except Exception as exc:
+                if _is_driver_dead_exc(exc):
+                    raise JmBrowserCrashed(f"重导航后点击 CF 时驱动已断开: {exc}") from exc
+        except JmBrowserCrashed:
+            raise
         except Exception as exc:
             logger.warning(f"重新导航首页异常(继续): {exc}")
         time.sleep(2.0)
         if not _wait_present(driver, SEL_LOGIN_SUBMIT, 18, logger):
             _log_login_diag(driver, logger)
-            # 区分:停在 CF 拦截页(换出口有救,抛 CF blocked 触发回退)vs 真首页没加载出按钮
             try:
                 _html = driver.page_source or ""
-            except Exception:
+            except Exception as exc:
+                if _is_driver_dead_exc(exc):
+                    raise JmBrowserCrashed(f"等待登录按钮时驱动已断开: {exc}") from exc
                 _html = ""
             try:
                 _title = driver.title
             except Exception:
                 _title = ""
+            try:
+                _url = getattr(driver, "current_url", "") or ""
+            except Exception:
+                _url = ""
+            err_code = _is_browser_error_page(_html, _title, _url)
+            if err_code:
+                raise JmProxyError(
+                    f"首页渲染为 Chrome 网络错误页({err_code})— 代理/网络不可达",
+                    stage="wait_login_form_neterr",
+                    browser_error=err_code,
+                )
             if _is_cf_challenge_page(_html, _title):
                 raise JmCloudflareBlocked(
                     "首页被 Cloudflare 拦截(Attention Required/挑战页)— 此出口 IP 过不了盾",
@@ -1019,7 +1812,7 @@ def _genuine_login(driver, username: str, password: str, logger) -> None:
             )
     logger.info("登录入口已就绪")
 
-    # 2) 显示登录模态框(让提交按钮可点)+ JS 填表
+    before_cookies = _snapshot_auth_cookies(driver)
     _dismiss_overlays(driver, logger)
     _js_show_modal(driver, SEL_LOGIN_MODAL, logger)
     time.sleep(1.5)
@@ -1034,27 +1827,21 @@ def _genuine_login(driver, username: str, password: str, logger) -> None:
         _log_login_diag(driver, logger)
         raise JmLoginEndpointError(f"填写登录表单失败(返回 {ret})", stage="fill_login_form", fill_ret=ret)
 
-    # 3) 真实点击登录按钮 → 触发页面原生 $.post('/login')
-    time.sleep(0.6)
+    time.sleep(0.5)
     logger.info("真实点击登录按钮 .login_submit(触发页面原生 $.post('/login'))...")
     if not _genuine_click(driver, SEL_LOGIN_SUBMIT, "登录按钮", logger):
         raise JmLoginEndpointError("点击登录按钮失败", stage="click_login")
-    logger.info("已点击登录,等待登录完成(页面成功后会跳转)...")
-    time.sleep(5.0)
+    logger.info("已点击登录,轮询等待 $.post('/login') 落袋(最多 20 秒)...")
+    _wait_for_login_completion(driver, before_cookies, logger, timeout_sec=20)
 
 
 def _looks_like_error_page(html: str) -> bool:
-    """判断是否 JM 服务端错误页(/user/ 5xx:500 空响应 / 极短错误页,浏览器渲染成"当前无法处理此请求")。
-
-    真实 /user/ 业务页 >100KB 且含 data-dailyid / login-bouns / bouns-popup;
-    5xx 错误页 body 极短(500 空响应渲染)且无这些业务元素。体积 + 业务元素双守卫,避免误判。
-    """
     low = (html or "").lower()
     if any(k in low for k in ("data-dailyid", "login-bouns", "bouns-popup")):
-        return False  # 含业务元素 = 正常登录态页,绝不是错误页
+        return False
     n = len(low)
     if n < 4000:
-        return True  # 正常 /user/ 页几十~几百 KB;<4KB 基本是 5xx 空响应/错误页
+        return True
     if any(k in low for k in (
         "无法处理此请求", "unable to handle", "currently unable",
         "internal server error", "500 internal", "502 bad gateway",
@@ -1064,53 +1851,95 @@ def _looks_like_error_page(html: str) -> bool:
     return False
 
 
-def _goto_user_and_get_daily_id(driver, logger) -> str:
-    """导航 /user/(genuine),确认登录态并取 daily_id。
+def _goto_user_and_get_daily_id(
+    driver,
+    logger,
+    *,
+    recheck_on_missing: bool = True,
+) -> str:
+    """导航 /user/(genuine),确认登录态并取 daily_id。"""
 
-    raise JmCloudflareBlocked / JmUserPageUnavailable(/user/ 5xx→保底) / JmLoginFailed(真未登录)。
-    """
-    logger.info(f"导航 {USER_URL}(验证登录态 + 取 daily_id)...")
-    try:
-        driver.uc_open_with_reconnect(USER_URL, reconnect_time=3)
-    except Exception as exc:
-        raise JmNetworkError(f"导航 /user/ 失败: {type(exc).__name__}: {exc}") from exc
-    time.sleep(2.0)
-    html = driver.page_source or ""
-    try:
-        _t = driver.title
-    except Exception:
-        _t = ""
-    if _is_cf_challenge_page(html, _t):
-        raise JmCloudflareBlocked("导航 /user/ 被 CF 拦(出现挑战页)", stage="goto_user")
-    m = re.search(r'data-dailyid=["\'](\d+)["\']', html)
-    if m:
-        logger.info(f"✓ 已登录(/user/ 含 data-dailyid={m.group(1)})")
-        return m.group(1)
-    # 无 data-dailyid:先区分「/user/ 服务端 5xx 错误页」与「真未登录」
-    if _looks_like_error_page(html):
-        snippet = re.sub(r"\s+", " ", html[:200])
-        logger.warning(f"/user/ 返回服务端错误页(len={len(html)},疑似 JM 5xx),将保底改用首页签到")
-        raise JmUserPageUnavailable(
-            "/user/ 返回 JM 服务端错误页(5xx,与登录态无关)",
-            stage="user_page_5xx", page_len=len(html), page_head=snippet,
-        )
-    # 页面正常加载但无 data-dailyid → 才是真未登录(账密错/登录没生效)
-    logged_markers = ("logout" in html.lower()) or ("userdetails" in html.lower())
+    def _fetch_and_check(attempt_label: str) -> tuple[str | None, str, str, str]:
+        logger.info(f"同标签页导航 {USER_URL}({attempt_label})...")
+        try:
+            _safe_navigate(driver, USER_URL, logger, use_reconnect=False, reconnect_time=3)
+        except JmBrowserCrashed:
+            raise
+        except Exception as exc:
+            raise JmNetworkError(f"导航 /user/ 失败: {type(exc).__name__}: {exc}") from exc
+        time.sleep(2.0)
+        try:
+            html = driver.page_source or ""
+        except Exception as exc:
+            if _is_driver_dead_exc(exc):
+                raise JmBrowserCrashed(f"读取 /user/ 页面时驱动已断开: {exc}") from exc
+            html = ""
+        try:
+            title = driver.title or ""
+        except Exception:
+            title = ""
+        try:
+            url = getattr(driver, "current_url", "") or ""
+        except Exception:
+            url = ""
+        err_code = _is_browser_error_page(html, title, url)
+        if err_code:
+            raise JmNetworkError(f"导航 /user/ 渲染为 Chrome 网络错误页({err_code})", stage="goto_user")
+        if _is_cf_challenge_page(html, title):
+            raise JmCloudflareBlocked("导航 /user/ 被 CF 拦(出现挑战页)", stage="goto_user")
+        m = re.search(r'data-dailyid=["\'](\d+)["\']', html)
+        if m:
+            return m.group(1), html, title, url
+        if _looks_like_error_page(html):
+            snippet = re.sub(r"\s+", " ", html[:200])
+            logger.warning(f"/user/ 返回服务端错误页(len={len(html)},疑似 JM 5xx),将保底改用首页签到")
+            raise JmUserPageUnavailable(
+                "/user/ 返回 JM 服务端错误页(5xx,与登录态无关)",
+                stage="user_page_5xx", page_len=len(html), page_head=snippet,
+            )
+        return None, html, title, url
+
+    daily_id, html, _t, _u = _fetch_and_check("验证登录态 + 取 daily_id")
+    if daily_id:
+        logger.info(f"✓ 已登录(/user/ 含 data-dailyid={daily_id})")
+        return daily_id
+
+    # 若页面未显式报账密错且允许复核:等 3s 再刷一次 /user/,避开源站 session 刚写入时的瞬时延迟
+    cred_err = _detect_credential_error_text(html, driver=driver)
+    if recheck_on_missing and not cred_err:
+        logger.warning("/user/ 暂未见 data-dailyid 且无明确报错,等待 3 秒后复核一次...")
+        time.sleep(3.0)
+        daily_id2, html, _t, _u = _fetch_and_check("复核登录态")
+        if daily_id2:
+            logger.info(f"✓ 复核确认已登录(/user/ 含 data-dailyid={daily_id2})")
+            return daily_id2
+        cred_err = _detect_credential_error_text(html, driver=driver)
+
+    # 注意:匿名首页本来就含 "logout" 字符串(2026-12-04 实测),不能把 "logout" 当已登录标记
+    auth_cookies = _snapshot_auth_cookies(driver)
+    has_remember = any(k in auth_cookies for k in _AUTH_COOKIE_NAMES)
     snippet = re.sub(r"\s+", " ", html[:300])
     raise JmLoginFailed(
-        "登录后 /user/ 仍非登录态(账密可能错误,或登录未生效)",
-        stage="verify_login", logged_markers=logged_markers, page_head=snippet,
+        f"登录后 /user/ 仍非登录态({'凭证错误:' + cred_err if cred_err else '登录未生效,非明确账密错'})",
+        stage="verify_login",
+        explicit_cred_error=bool(cred_err),
+        has_remember_cookie=has_remember,
+        page_url=_u,
+        page_head=snippet,
     )
 
 
 # ============================================================
-# 签到(真浏览器:真实点击 .login-bouns 触发页面原生 $.post)
+# 签到(真浏览器:点击 .login-bouns 触发页面原生 $.post)
 # ============================================================
 def _read_sign_button_state(driver, logger) -> tuple[bool, str]:
-    """读 .login-bouns 按钮状态。返回 (是否已签, 按钮文字)。读 DOM 不发请求。"""
-    from selenium.webdriver.common.by import By
     try:
-        btn = driver.find_element(By.CSS_SELECTOR, SEL_SIGN_BTN)
+        from selenium.webdriver.common.by import By
+        by_css = By.CSS_SELECTOR
+    except Exception:
+        by_css = "css selector"
+    try:
+        btn = driver.find_element(by_css, SEL_SIGN_BTN)
         text = (btn.text or "").strip()
         enabled = btn.is_enabled()
         already = (not enabled) or any(k in text for k in ("已簽", "已签", "已經簽", "已经签"))
@@ -1122,11 +1951,6 @@ def _read_sign_button_state(driver, logger) -> tuple[bool, str]:
 
 
 def _genuine_sign(driver, daily_id: str, logger, recheck_url: str = USER_URL) -> dict[str, Any]:
-    """显示签到弹窗 → 若未签则真实点击签到 → 重载 recheck_url(默认 /user/)读结果。
-
-    return: {"category": "signed_now"|"already_signed_today", "detail": ...}
-    raise JmSignEndpointError / JmCloudflareBlocked。
-    """
     logger.info("显示签到弹窗 #bouns-popup ...")
     _dismiss_overlays(driver, logger)
     _js_show_modal(driver, SEL_SIGN_POPUP, logger)
@@ -1142,11 +1966,12 @@ def _genuine_sign(driver, daily_id: str, logger, recheck_url: str = USER_URL) ->
         raise JmSignEndpointError("点击签到按钮失败", stage="click_sign")
     time.sleep(4.0)
 
-    # 重载确认签到结果(recheck_url:正常 /user/;/user/ 5xx 保底时传首页 /);已签则按钮禁用/文字变「已簽到」
-    logger.info(f"重载确认签到结果({recheck_url})...")
+    logger.info(f"同标签页重载确认签到结果({recheck_url})...")
     try:
-        driver.uc_open_with_reconnect(recheck_url, reconnect_time=3)
+        _safe_navigate(driver, recheck_url, logger, use_reconnect=False, reconnect_time=3)
         time.sleep(2.0)
+    except JmBrowserCrashed:
+        raise
     except Exception as exc:
         logger.warning(f"重载 {recheck_url} 异常(用当前页判定): {exc}")
     html = driver.page_source or ""
@@ -1163,7 +1988,6 @@ def _genuine_sign(driver, daily_id: str, logger, recheck_url: str = USER_URL) ->
         logger.info("✓ 签到成功(签到后按钮已变已签状态)")
         return {"category": "signed_now", "detail": text2 or "签到后按钮已禁用"}
 
-    # 兜底:页面文本扫已签 marker
     for marker in ("今日已簽到", "已簽到", "今日已签到", "已签到", "已經簽到"):
         if marker in html:
             logger.info(f"✓ 兜底:页面含 '{marker}' = 已签")
@@ -1186,20 +2010,15 @@ def _chunked_sleep(total_sec: int, chunk: int = 30) -> None:
 
 
 # ============================================================
-# 一次完整尝试:开浏览器过 CF → 账密登录 → 签到 → 关浏览器
-# 出口策略:配了 proxy 先走 proxy,被 CF 拦/页面加载不出/网络错 → 自动回退本机 VPS IP 直连
+# 一次完整尝试:开浏览器过 CF → 复用/账密登录 → 签到 → 关浏览器
 # ============================================================
 def _get_daily_id_from_home(driver, logger) -> str:
-    """/user/ 不可用时的保底:导航首页(/)取 data-dailyid + 验证登录态。
-
-    首页 DOM 同样含 data-dailyid / #bouns-popup / .login-bouns(2026 HAR 证实)。
-    拿到 data-dailyid → 返回;没有但含登录态标志(logout/签到按钮) → 返回 ''(签到不强依赖 daily_id,
-    历史 v1.1.0 空 body 亦可签,服务器靠 session 自推);都没有 → 才判真未登录 JmLoginFailed。
-    """
-    logger.info("保底:导航首页(/)取 data-dailyid + 验证登录态(绕开 5xx 的 /user/)...")
+    logger.info("保底:同标签页导航首页(/)取 data-dailyid + 验证登录态(绕开 5xx 的 /user/)...")
     try:
-        driver.uc_open_with_reconnect(HOME_URL, reconnect_time=3)
+        _safe_navigate(driver, HOME_URL, logger, use_reconnect=False, reconnect_time=3)
         time.sleep(2.0)
+    except JmBrowserCrashed:
+        raise
     except Exception as exc:
         logger.warning(f"保底导航首页异常(继续): {exc}")
     html = driver.page_source or ""
@@ -1213,71 +2032,156 @@ def _get_daily_id_from_home(driver, logger) -> str:
     if m:
         logger.info(f"✓ 保底:首页确认登录态(data-dailyid={m.group(1)})")
         return m.group(1)
-    if ("logout" in html.lower()) or ("userdetails" in html.lower()) or ("login-bouns" in html):
-        logger.info("✓ 保底:首页含登录态标志(无 dailyid 但有 logout/签到入口),继续签到")
+    # 匿名首页含 "logout" 和 ".login_submit",故仅当不含 .login_submit 且含业务签到/用户入口时才认登录态
+    if (
+        ("login-bouns" in html or "userdetails" in html.lower())
+        and "login_submit" not in html
+    ):
+        logger.info("✓ 保底:首页含登录态标志(无 dailyid 但有签到入口且无登录表单),继续签到")
         return ""
-    # 首页也非登录态 → 登录是真失败了(账密错/登录没生效),非 /user/ 故障
     raise JmLoginFailed(
-        "保底:首页仍非登录态(登录可能真失败,非 /user/ 故障)",
-        stage="verify_login_home", logged_markers=False,
+        "保底:首页仍非登录态(登录未生效,非 /user/ 故障)",
+        stage="verify_login_home",
+        explicit_cred_error=bool(_detect_credential_error_text(html, driver=driver)),
     )
 
 
-def _attempt_via_outlet(config: dict, context: Any, logger, proxy: str | None) -> RunResult:
-    """用指定出口(proxy 或 None=本机直连)完整跑一次:过 CF → 登录 → 签到。
-
-    签到复检默认走 /user/;若 /user/ 服务端 5xx(JmUserPageUnavailable),
-    自动保底改用首页(/)完成签到(首页同样含签到弹窗/按钮/登录态)。
-    """
-    username = (config.get("username") or "").strip()
-    password = (config.get("password") or "").strip()
-    outlet_tag = proxy or "vps-direct"
-    driver = None
-    vdisplay = None
-    try:
-        driver, vdisplay = _open_browser_pass_cf(logger, context, proxy)
+def _login_and_verify(driver, username: str, password: str, logger) -> tuple[str, str]:
+    """执行登录并校验登录态(含同会话重登一次兜底,不重过 CF),返回 (daily_id, via)。"""
+    for login_try in range(1, 3):
+        if login_try > 1:
+            logger.warning("首次登录未生效且无账密报错,在已过 CF 的同一浏览器会话内重登一次...")
+            _safe_navigate(driver, HOME_URL, logger, use_reconnect=False, reconnect_time=3)
+            time.sleep(2.0)
         _genuine_login(driver, username, password, logger)
         try:
             daily_id = _goto_user_and_get_daily_id(driver, logger)
-            result = _genuine_sign(driver, daily_id, logger, recheck_url=USER_URL)
-            via = "user_page"
+            return daily_id, "user_page"
         except JmUserPageUnavailable as exc:
             logger.warning(f"⚠️ /user/ 页面 JM 服务端不可用({exc}) → 保底改用首页签到...")
             daily_id = _get_daily_id_from_home(driver, logger)
-            result = _genuine_sign(driver, daily_id, logger, recheck_url=HOME_URL)
-            via = "homepage_fallback"
+            return daily_id, "homepage_fallback"
+        except JmLoginFailed as exc:
+            if exc.diag.get("explicit_cred_error"):
+                raise  # 明确账密错误,立即终止绝不重试
+            if login_try < 2:
+                logger.warning(f"第 {login_try} 次登录后未检测到登录态({exc}),准备同会话重登...")
+                continue
+            # 同会话连续两次登录均未生效但仍无账密报错 → 转可重试的 JmLoginEndpointError 给外层
+            raise JmLoginEndpointError(
+                f"同一浏览器会话连续 2 次登录后仍未检测到登录态(非明确账密错): {exc}",
+                stage="verify_login_retry_exhausted",
+                cf_passed=True,
+            ) from exc
+    raise JmLoginEndpointError("登录流程异常结束", stage="verify_login")
+
+
+def _attempt_via_outlet(config: dict, context: Any, logger, proxy: str | None) -> RunResult:
+    username = (config.get("username") or "").strip()
+    password = (config.get("password") or "").strip()
+    engine = str(config.get("browser_engine") or "auto").strip().lower()
+    persist_profile = bool(config.get("persist_profile", True))
+    browser_timezone = str(config.get("browser_timezone") or "").strip()
+    outlet_tag = proxy or "vps-direct"
+    driver = None
+    vdisplay = None
+    cf_passed = False
+    try:
+        driver, vdisplay = _open_browser_pass_cf(
+            logger,
+            context,
+            proxy,
+            engine=engine,
+            persist_profile=persist_profile,
+            browser_timezone=browser_timezone,
+        )
+        cf_passed = True
+
+        # v1.9.0: 若持久化 Profile 仍保持 180 天登录态,直接跳过登录去签到
+        reused_daily_id = _try_reuse_existing_session(driver, logger) if persist_profile else None
+        if reused_daily_id is not None:
+            daily_id = reused_daily_id
+            via = "session_reused"
+            recheck_url = USER_URL if "/user" in (getattr(driver, "current_url", "") or "") else HOME_URL
+        else:
+            daily_id, via = _login_and_verify(driver, username, password, logger)
+            recheck_url = USER_URL if via == "user_page" else HOME_URL
+
+        result = _genuine_sign(driver, daily_id, logger, recheck_url=recheck_url)
         cat = result.get("category", "signed_now")
         detail = result.get("detail", "")
         prefix = "今日已签到过了" if cat == "already_signed_today" else "签到成功"
-        return RunResult(success=True, message=f"{prefix}: {detail}",
-                         data={"category": cat, "outlet": outlet_tag, "via": via, **result})
+        return RunResult(
+            success=True,
+            message=f"{prefix}: {detail}",
+            data={
+                "category": cat,
+                "outlet": outlet_tag,
+                "engine": "cdp" if getattr(driver, "is_cdp_mode", False) else "uc",
+                "via": via,
+                **result,
+            },
+        )
+    except JmError as exc:
+        if cf_passed:
+            exc.diag.setdefault("cf_passed", True)
+        raise
     finally:
         _quit_browser(driver, vdisplay)
 
 
-def _attempt_once(config: dict, context: Any, logger) -> RunResult:
-    """单次尝试。配了 proxy 则先走 proxy,失败(CF 拦/页面加载/网络)自动回退本机 VPS IP 直连。
+def _attempt_once(
+    config: dict,
+    context: Any,
+    logger,
+    *,
+    burned_outlets: set[str] | None = None,
+) -> RunResult:
+    """单次尝试:按顺序尝试 proxy 列表中的干净出口;仅显式开启 fallback_direct 才回退直连。"""
+    proxies = _parse_proxy_list(config.get("proxy"))
+    fallback_direct = bool(config.get("fallback_direct", False))
+    if proxies:
+        outlets: list[str | None] = [*proxies, None] if fallback_direct else list(proxies)
+    else:
+        outlets = [None]
 
-    回退发生在单次 attempt 内部,不消耗 max_retries。账密错(JmLoginFailed)/签到按钮问题
-    (JmSignEndpointError)与出口 IP 无关,直接上抛不回退。
-    """
-    proxy = (config.get("proxy") or "").strip() or None
-    outlets = [proxy, None] if proxy else [None]  # 配了代理:先代理、本机保底;没配:直接本机
+    burned = burned_outlets if burned_outlets is not None else set()
+    active_outlets = [o for o in outlets if (o or "vps-direct") not in burned]
+    if not active_outlets:
+        raise JmCloudflareBlocked(
+            f"全部出口({[o or 'vps-direct' for o in outlets]})均已触发防烧分熔断,停止重试以保护 IP 信任分",
+            stage="outlet_circuit_breaker",
+            all_burned=True,
+        )
+
     last_exc: Exception | None = None
-    for idx, outlet in enumerate(outlets):
+    for idx, outlet in enumerate(active_outlets):
+        outlet_key = outlet or "vps-direct"
         tag = f"代理出口 {outlet}" if outlet else "本机 VPS IP 直连"
         if idx > 0:
-            logger.warning(f"⚠️ 上一出口失败,回退到【{tag}】重试本次尝试(不消耗 max_retries)...")
+            logger.warning(f"⚠️ 上一出口失败,切换到备用出口【{tag}】(不消耗 max_retries)...")
         else:
             logger.info(f"本次尝试出口:【{tag}】")
         try:
             return _attempt_via_outlet(config, context, logger, outlet)
         except JmLoginFailed:
-            raise  # 账密错,换出口也救不了
-        except (JmCloudflareBlocked, JmLoginEndpointError, JmNetworkError) as exc:
+            raise
+        except (JmProxyError, JmCloudflareBlocked, JmLoginEndpointError, JmNetworkError, JmBrowserCrashed) as exc:
             last_exc = exc
             logger.error(f"出口【{tag}】失败({type(exc).__name__}): {exc}")
-            # 仍有下一出口则继续回退;否则循环结束后抛 last_exc
+            # 防烧分熔断:某出口整轮 0 clearance 或遭遇 CF 终态封锁,记入熔断集避免后续重复狂点
+            if isinstance(exc, JmCloudflareBlocked) and (
+                exc.diag.get("zero_clearance") or exc.diag.get("terminal_blocked")
+            ):
+                burned.add(outlet_key)
+                logger.warning(
+                    f"出口【{tag}】触发防烧分熔断(zero_clearance={exc.diag.get('zero_clearance')}, "
+                    f"terminal_blocked={exc.diag.get('terminal_blocked')}),本次运行不再重复冲击此出口。"
+                )
+            # 主出口已过 CF 盾后的进程/站内异常不盲目切出口消耗其它 IP 信任分
+            if idx == 0 and len(active_outlets) > 1 and exc.diag.get("cf_passed") and not isinstance(exc, JmProxyError):
+                logger.warning("主出口已通过 CF,本次异常非出口 IP 问题,跳过切换备用出口以保护 IP 信任分。")
+                raise
     raise last_exc if last_exc else JmNetworkError("所有出口均失败且无明确异常")
 
 
@@ -1294,23 +2198,22 @@ def run(config: dict, context: Any) -> RunResult:
     delay = int(config.get("random_delay_sec", 0) or 0)
     max_retries = int(config.get("max_retries", 3) or 3)
     retry_interval = int(config.get("retry_interval_sec", 300) or 300)
+    engine = str(config.get("browser_engine") or "auto").strip().lower()
 
     if not username or not password:
         logger.error("username 或 password 字段为空")
-        return RunResult(success=False, message="请填写 JM 用户名 + 密码(v1.6.1 改用账密真浏览器登录)")
+        return RunResult(success=False, message="请填写 JM 用户名 + 密码(全真浏览器账密登录)")
 
     trigger_type = str(getattr(context, "trigger_type", "scheduled") or "scheduled")
     if trigger_type == "manual" and delay > 0:
         logger.info(f"trigger_type=manual(用户立即触发)→ 跳过 random_delay({delay}s)立即开始")
         delay = 0
     instance_timeout = int(getattr(context, "timeout_sec", 0) or 0)
-    # 单次业务耗时上限(用于把 random_delay cap 在不会被 timeout 强杀的范围内)。
-    # 一个出口最坏:CF ≈139s(见 _solve_cf_challenge 预算)+ 登录 ≈25s + 签到 ≈15s ≈ 180s;
-    # 配了 proxy 时单次 attempt 内还会回退本机再跑一遍 → ×2 ≈ 360s。取 360 覆盖最坏路径。
-    # (v1.7.3 修:原值 180 只够单出口且是旧 CF 预算,配代理时估不足,delay cap 会放得过宽。)
+    proxies = _parse_proxy_list(config.get("proxy"))
+    fallback_direct = bool(config.get("fallback_direct", False))
+    outlet_count = max(1, len(proxies) + (1 if (proxies and fallback_direct) else 0))
     single_outlet_budget = 180
-    outlet_factor = 2 if (config.get("proxy") or "").strip() else 1
-    estimated_budget = single_outlet_budget * outlet_factor + (max_retries - 1) * retry_interval
+    estimated_budget = single_outlet_budget * outlet_count + (max_retries - 1) * retry_interval
     safe_budget = max(0, instance_timeout - estimated_budget)
     if instance_timeout > 0 and delay > safe_budget:
         original = delay
@@ -1330,31 +2233,46 @@ def run(config: dict, context: Any) -> RunResult:
         logger.info("随机延迟禁用,立即开始")
 
     try:
-        _ensure_dependencies(logger)
+        _ensure_dependencies(logger, need_chromedriver=(engine != "cdp"))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         logger.error(f"依赖安装失败(命令执行失败): {exc}")
         return RunResult(success=False, message=f"依赖安装失败(某条安装命令执行失败,详见日志): {exc}")
     except RuntimeError as exc:
-        # _ensure_dependencies 主动抛的可操作错误(无包管理器 / 非 root 无 sudo / Xvfb 装不上 / Chrome 下载失败等),
-        # 消息本身即处理指引,直接透传给用户(不再套"可能权限不足"这类误导性猜测)。
         logger.error(f"依赖安装失败: {exc}")
         return RunResult(success=False, message=f"依赖安装失败: {exc}")
 
+    burned_outlets: set[str] = set()
     last_exc: Exception | None = None
     for attempt in range(1, max_retries + 1):
-        logger.info(f"========= 第 {attempt}/{max_retries} 次尝试(真浏览器:过 CF → 账密登录 → 签到)=========")
+        logger.info(f"========= 第 {attempt}/{max_retries} 次尝试(真浏览器 engine={engine}:过 CF → 登录 → 签到)=========")
         try:
-            return _attempt_once(config, context, logger)
+            return _attempt_once(config, context, logger, burned_outlets=burned_outlets)
         except JmLoginFailed as exc:
-            logger.error(f"登录失败(疑似账密错),无重试: {exc}")
-            return RunResult(success=False, message=str(exc), data={"category": "login_failed", **exc.to_data()})
+            if exc.diag.get("explicit_cred_error"):
+                logger.error(f"登录失败(明确账密错误),无重试: {exc}")
+                return RunResult(success=False, message=str(exc), data={"category": "login_failed", **exc.to_data()})
+            last_exc = exc
+            logger.error(f"第 {attempt} 次登录未生效(非明确账密错): {exc}")
         except (JmCloudflareBlocked, JmLoginEndpointError, JmSignEndpointError,
-                JmNetworkError, JmUserPageUnavailable) as exc:
+                JmNetworkError, JmUserPageUnavailable, JmProxyError, JmBrowserCrashed) as exc:
             last_exc = exc
             logger.error(f"第 {attempt} 次失败({type(exc).__name__}): {exc}")
+            if isinstance(exc, JmCloudflareBlocked) and exc.diag.get("all_burned"):
+                logger.warning("所有出口已触发防烧分熔断,提前结束不再继续重试。")
+                break
         except Exception as exc:
             last_exc = exc
             logger.exception(f"第 {attempt} 次未知异常 ({type(exc).__name__})")
+
+        # 检查是否所有出口均已被熔断,若已全部熔断则无需再等 retry_interval
+        if proxies:
+            planned = [*(proxies), *(["vps-direct"] if fallback_direct else [])]
+        else:
+            planned = ["vps-direct"]
+        if all(o in burned_outlets for o in planned):
+            logger.warning("全部配置出口已触发防烧分熔断,跳过剩余重试等待以保护 IP 信任分。")
+            break
+
         if attempt < max_retries:
             logger.info(f"将在 {retry_interval} 秒后整体重试...")
             _chunked_sleep(retry_interval)
@@ -1370,6 +2288,7 @@ def run(config: dict, context: Any) -> RunResult:
         data={
             "category": "exhausted_retries", "max_retries": max_retries,
             "retry_interval_sec": retry_interval,
+            "burned_outlets": sorted(burned_outlets),
             "last_error_repr": repr(last_exc) if last_exc else None, **last_diag,
         },
     )
@@ -1395,6 +2314,10 @@ if __name__ == "__main__":
         "username": os.environ.get("JM_USERNAME", ""),
         "password": os.environ.get("JM_PASSWORD", ""),
         "proxy": os.environ.get("JM_PROXY", ""),
+        "browser_engine": os.environ.get("JM_ENGINE", "auto"),
+        "persist_profile": os.environ.get("JM_PERSIST_PROFILE", "true").lower() != "false",
+        "fallback_direct": os.environ.get("JM_FALLBACK_DIRECT", "false").lower() == "true",
+        "browser_timezone": os.environ.get("JM_TIMEZONE", ""),
         "random_delay_sec": int(os.environ.get("JM_DELAY", "0") or 0),
         "max_retries": int(os.environ.get("JM_MAX_RETRIES", "3") or 3),
         "retry_interval_sec": int(os.environ.get("JM_RETRY_INTERVAL", "300") or 300),

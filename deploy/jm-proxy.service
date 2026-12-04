@@ -1,0 +1,30 @@
+[Unit]
+Description=JMComic SOCKS5 egress via Hysteria2
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=client.json:/etc/jm-proxy/client.json
+ExecStartPre=/usr/local/libexec/jm-proxy/sing-box check -c %d/client.json
+ExecStart=/usr/local/libexec/jm-proxy/sing-box run -c %d/client.json
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+# sing-box subscribes to route/interface changes through netlink.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
