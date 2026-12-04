@@ -198,6 +198,11 @@ export function InstanceFormSheet({
 
         <div className="flex-1 overflow-y-auto px-6 py-5">
           <DynamicForm
+            key={
+              isEdit && instance
+                ? `edit-${instance.id}-${instance.updated_at ?? ''}-${JSON.stringify(initialValues)}`
+                : `create-${script.slug}`
+            }
             fields={script.fields_schema}
             initialValues={initialValues}
             secretsSet={secretsSet}

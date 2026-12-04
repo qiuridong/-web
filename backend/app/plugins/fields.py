@@ -134,6 +134,10 @@ def merge_secrets(
             # secret 字段:None / 空字符串 → 保留旧值(用户没改密码)
             if v is None or (isinstance(v, str) and v == ""):
                 continue
+        elif v is None:
+            # 非 secret 字段显式传 None → 清空(移除该 key,交由后续 validate_config 校验/回默认)
+            merged.pop(k, None)
+            continue
         merged[k] = v
     return merged
 

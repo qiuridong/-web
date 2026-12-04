@@ -726,7 +726,22 @@ export function DynamicForm({
       } else if (f.type === 'multiselect') {
         out[f.key] = Array.isArray(v) ? v : [];
       } else if (v === '' || v === undefined) {
-        if (!f.required) continue;
+        // 编辑模式下,原本填过值的可选 string/multiline 清空后必须显式提交 '' 覆盖旧值,
+        // 否则后端 PATCH merge_secrets 以 old_config 为基底会原样保留旧值(如 proxy 永远清不掉)
+        const prev = initialValues?.[f.key];
+        const hadPrevString = typeof prev === 'string' && prev !== '';
+        if (
+          mode === 'edit' &&
+          !f.required &&
+          (f.type === 'string' || f.type === 'multiline') &&
+          !f.min_length &&
+          !f.pattern &&
+          hadPrevString
+        ) {
+          out[f.key] = '';
+        } else if (!f.required) {
+          continue;
+        }
       } else {
         out[f.key] = v;
       }
