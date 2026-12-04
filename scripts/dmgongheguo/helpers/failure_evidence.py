@@ -252,7 +252,12 @@ class FailureEvidence:
                                   ("logcat", ("logcat", "-d", "-t", "300", "-v", "brief"))):
                 if deadline - time.monotonic() < 2:
                     break
-                result = collect(part, lambda timeout: adb.run("shell", *command, timeout=timeout, check=False, sensitive=True))
+                result = collect(
+                    part,
+                    lambda timeout, cmd=command: adb.run(
+                        "shell", *cmd, timeout=timeout, check=False, sensitive=True
+                    ),
+                )
                 if result is None:
                     continue
                 raw = result.stdout

@@ -365,10 +365,18 @@ def run_beta(config, context, *, adb_factory, result_type, lifecycle_factory, si
     try:
         account = normalized_account(config)
         delay = bounded(config, "random_delay_sec", 0, 0, 1800)
+        trigger_type = str(getattr(context, "trigger_type", "scheduled") or "scheduled")
+        if trigger_type == "manual" and delay > 0:
+            logger.info("trigger_type=manual，跳过随机延迟(%ss)", delay)
+            delay = 0
         if delay:
             import random
 
-            time.sleep(random.randint(0, delay))
+            remaining = random.randint(0, delay)
+            while remaining > 0:
+                step = min(30, remaining)
+                time.sleep(step)
+                remaining -= step
         adb_path = str(config.get("adb_path") or "/opt/android-sdk/platform-tools/adb")
         adb = adb_factory(adb_path, str(config.get("adb_serial") or "emulator-6554"), logger)
         adb.evidence = diagnostics

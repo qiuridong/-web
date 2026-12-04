@@ -1,6 +1,6 @@
-"""COKLW 每日签到 — https://coklw.net/
+"""COKLW 每日签到 — https://moeatlas.xyz/ (原 coklw.net / re.coklwllt.net)
 
-实现方案:用户提供已登录 cookie,脚本走 WordPress admin-ajax.php 接口
+实现方案:用户提供已登录 cookie 或账密,脚本走 WordPress admin-ajax.php 接口
 1. 调状态接口(action=a1695e2e97b11317858156779ec6ab41,带子查询 checkSigned)
    → 拿响应顶层 `_nonce` + `customPointSignDaily.signed`
 2. 若已签到(`signed === True`),直接返回 success
@@ -8,7 +8,13 @@
    GET /wp-admin/admin-ajax.php?_nonce=<n>&action=07e2fafdb61c964ff31938b1ac72ace4&type=goSign
 4. code==0 + msg 含"签到" → success;否则 failure
 
-签到 action hash / 状态 action hash / 子查询格式 全部从 HAR 真实抓包提取。
+v1.2.0 维护修复:
+- 同步最新站点域名 https://moeatlas.xyz,支持配置字段 base_url(以后换域名无需改代码)
+- 修复 Cookie domain 硬编码 "coklw.net" 导致换域名后纯 Cookie 永远无法发送的 Bug
+- Cookie/UA 清洗(自动剥除误粘的 Cookie: 前缀与换行,拦截非 ASCII 防 httpx 编码崩溃)
+- 对瞬时 5xx/52x 与传输层超时/断连增加有界指数退避重试(绝不对 403/429 重试);403 给出域名迁移提示
+- 修复 __main__ 本地测试入口 run_id=0/instance_id=0 永远触发 dry-run 短路的 Bug
+- 修复 timeout_sec=None 异常,并兜底 manual 触发跳过随机延迟
 
 主程序契约:见 `进度/设计/后端架构.md` § 3.3。
 本文件可独立用 `python main.py` 测试,见底部 __main__ 块。
@@ -19,11 +25,11 @@ import json
 import logging
 import os
 import random
-import re
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -31,7 +37,8 @@ import httpx
 # 接口常量(从 HAR 真实抓包提取)
 # ---------------------------------------------------------------------------
 
-BASE_URL = "https://coklw.net"
+DEFAULT_BASE_URL = "https://moeatlas.xyz"
+BASE_URL = DEFAULT_BASE_URL
 AJAX_PATH = "/wp-admin/admin-ajax.php"
 
 # 状态聚合接口的外层 action hash
@@ -53,6 +60,10 @@ SUCCESS_MSG_KEYWORDS = ("签到", "勇士", "已签", "成功")
 
 # WordPress logged-in cookie 名前缀(后接 32 位 COOKIEHASH,因站点配置而异)
 LOGGED_IN_COOKIE_PREFIX = "wordpress_logged_in_"
+
+# 允许自动重试的瞬时服务端状态码(绝不重试 403/429,避免触发风控)
+RETRYABLE_STATUS_CODES = frozenset({500, 502, 503, 504, 520, 521, 522, 523, 524, 525})
+RETRY_BACKOFFS_SEC = (3, 10)
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +89,7 @@ class CoklwError(Exception):
 
 
 class CookieMissingError(CoklwError):
-    """cookie 字段为空 / 缺关键 wordpress_logged_in_* 项。"""
+    """cookie 字段为空 / 格式非法 / 缺关键 wordpress_logged_in_* 项。"""
 
 
 class NotLoggedInError(CoklwError):
@@ -97,13 +108,55 @@ class LoginFailedError(CoklwError):
 # 工具函数
 # ---------------------------------------------------------------------------
 
+def _normalize_base_url(raw: str | None) -> str:
+    """规范化站点根地址(去尾部斜杠并校验 scheme/host)。"""
+    text = (raw or "").strip().rstrip("/")
+    if not text:
+        return DEFAULT_BASE_URL
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise CoklwError(f"站点地址 base_url 格式非法: {raw!r}(需以 http:// 或 https:// 开头)")
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+
+
+def _sanitize_cookie(raw: str | None) -> str:
+    """清洗 cookie 字符串:剥除误粘的 Cookie: 前缀和换行,拦截非 ASCII 字符防编码崩溃。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("cookie:"):
+        text = text.split(":", 1)[1].strip()
+    text = text.replace("\r", "").replace("\n", "").strip()
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise CookieMissingError(
+            "Cookie 含非 ASCII 字符(可能误粘了中文或全角符号),请重新从浏览器 DevTools 复制纯英文 cookie"
+        ) from exc
+    return text
+
+
+def _sanitize_ua(raw: str | None) -> str:
+    default_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0"
+    )
+    text = (raw or "").replace("\r", "").replace("\n", "").strip()
+    if not text:
+        return default_ua
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        return default_ua
+    return text
+
+
 def _validate_cookie(cookie: str) -> None:
     """简单校验 cookie 字符串是否包含 wordpress_logged_in_* 项。"""
-    if not cookie or not cookie.strip():
+    cleaned = _sanitize_cookie(cookie)
+    if not cleaned:
         raise CookieMissingError("Cookie 字段为空,请按字段说明从浏览器复制 cookie 字符串")
-    # 不要求一定有 LOGGED_IN_COOKIE_PREFIX(用户可能只复制了 sec_),只 warn 不抛
-    # —— 其实为可靠性,这里抛一下,因为没这个签到几乎必失败
-    if LOGGED_IN_COOKIE_PREFIX not in cookie:
+    if LOGGED_IN_COOKIE_PREFIX not in cleaned:
         raise CookieMissingError(
             f"Cookie 字符串中未找到 `{LOGGED_IN_COOKIE_PREFIX}*=...` 项,"
             "请确保从浏览器复制了登录后的 cookie(典型有效期 14 天)"
@@ -111,16 +164,8 @@ def _validate_cookie(cookie: str) -> None:
 
 
 def _build_status_query() -> str:
-    """构造状态接口 query string(WordPress batch 调用格式)。
-
-    形如:
-      action=a1695e2e97b11317858156779ec6ab41
-      &07e2fafdb61c964ff31938b1ac72ace4[type]=checkSigned
-    """
-    # action= 是顶层路由;子查询 hash[type]=name 告诉聚合 endpoint 调哪个子动作
-    # 这里只挂 checkSigned 一个子查询,响应足以拿到 _nonce + signed
+    """构造状态接口 query string(WordPress batch 调用格式)。"""
     inner_key = f"{SIGN_ACTION}[type]"
-    # 注意:httpx 会自动 url-encode,这里 [ ] 会被编码成 %5B %5D,与浏览器一致
     return f"?action={STATUS_ACTION}&{inner_key}={CHECK_SIGNED_TYPE}"
 
 
@@ -145,29 +190,81 @@ def _success_msg_match(msg: str) -> bool:
     return any(kw in msg for kw in SUCCESS_MSG_KEYWORDS)
 
 
+def _format_http_error(label: str, r: httpx.Response, base_url: str) -> str:
+    body = r.text[:200].strip()
+    if r.status_code == 403:
+        hint = f"(可能站点域名 {base_url} 已迁移或触发 Cloudflare 拦截,请检查 base_url 配置)"
+        return f"{label} HTTP 403 {hint}" + (f": {body}" if body else "")
+    return f"{label} HTTP {r.status_code}: {body}"
+
+
 # ---------------------------------------------------------------------------
-# HTTP 调用
+# HTTP 调用(带瞬时 5xx / 网络抖动有界重试)
 # ---------------------------------------------------------------------------
+
+def _request_with_retry(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    logger: logging.Logger,
+    *,
+    label: str,
+    deadline: float | None = None,
+    **kwargs: Any,
+) -> httpx.Response:
+    """发送 HTTP 请求;仅对瞬时 5xx/52x 或传输层异常做最多 3 次退避重试。"""
+    max_attempts = 1 + len(RETRY_BACKOFFS_SEC)
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            r = client.request(method, url, **kwargs)
+        except httpx.TransportError as exc:
+            last_exc = exc
+            if attempt >= max_attempts:
+                raise
+            wait = RETRY_BACKOFFS_SEC[attempt - 1]
+            if deadline is not None and time.monotonic() + wait + 5 > deadline:
+                raise
+            logger.warning(
+                f"{label} 网络抖动({type(exc).__name__}: {exc}),{wait}s 后第 {attempt + 1}/{max_attempts} 次重试..."
+            )
+            time.sleep(wait)
+            continue
+
+        if r.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts:
+            wait = RETRY_BACKOFFS_SEC[attempt - 1]
+            if deadline is not None and time.monotonic() + wait + 5 > deadline:
+                return r
+            logger.warning(
+                f"{label} 瞬时 HTTP {r.status_code},{wait}s 后第 {attempt + 1}/{max_attempts} 次重试..."
+            )
+            time.sleep(wait)
+            continue
+        return r
+    assert last_exc is not None
+    raise last_exc
+
 
 def fetch_status(
-    client: httpx.Client, logger: logging.Logger, *, require_login: bool = True
+    client: httpx.Client,
+    logger: logging.Logger,
+    *,
+    require_login: bool = True,
+    base_url: str = BASE_URL,
+    deadline: float | None = None,
 ) -> dict:
-    """调状态接口,返回完整 JSON。
-
-    - ``require_login=True``(签到路径):未登录抛 ``NotLoggedInError``。
-    - ``require_login=False``(登录前取 nonce):不校验登录态,直接返回(含 ``_nonce``)。
-    """
-    url = f"{BASE_URL}{AJAX_PATH}{_build_status_query()}"
+    """调状态接口,返回完整 JSON。"""
+    url = f"{base_url}{AJAX_PATH}{_build_status_query()}"
     logger.debug(f"GET status {url}")
-    r = client.get(url)
+    r = _request_with_retry(client, "GET", url, logger, label="状态接口", deadline=deadline)
     if r.status_code != 200:
-        raise CoklwError(
-            f"状态接口 HTTP {r.status_code}: {r.text[:200]}"
-        )
+        raise CoklwError(_format_http_error("状态接口", r, base_url))
     try:
         data = r.json()
     except ValueError as e:
-        raise CoklwError(f"状态接口返回非 JSON: {e}; body 头部: {r.text[:200]!r}")
+        raise CoklwError(f"状态接口返回非 JSON: {e}; body 头部: {r.text[:200]!r}") from e
+    if not isinstance(data, dict):
+        raise CoklwError(f"状态接口返回异常 JSON 类型({type(data).__name__}): {str(data)[:160]!r}")
 
     if require_login and not _is_logged_in(data):
         raise NotLoggedInError(
@@ -178,31 +275,40 @@ def fetch_status(
     return data
 
 
-def do_sign(client: httpx.Client, nonce: str, logger: logging.Logger) -> dict:
+def do_sign(
+    client: httpx.Client,
+    nonce: str,
+    logger: logging.Logger,
+    *,
+    base_url: str = BASE_URL,
+    deadline: float | None = None,
+) -> dict:
     """调签到接口,返回完整 JSON。"""
     url = (
-        f"{BASE_URL}{AJAX_PATH}"
+        f"{base_url}{AJAX_PATH}"
         f"?_nonce={nonce}&action={SIGN_ACTION}&type={GO_SIGN_TYPE}"
     )
     logger.debug(f"GET sign  {url}")
-    r = client.get(url)
+    r = _request_with_retry(client, "GET", url, logger, label="签到接口", deadline=deadline)
     if r.status_code != 200:
-        raise CoklwError(
-            f"签到接口 HTTP {r.status_code}: {r.text[:300]}"
-        )
+        raise CoklwError(_format_http_error("签到接口", r, base_url))
     try:
         data = r.json()
     except ValueError as e:
-        raise CoklwError(f"签到接口返回非 JSON: {e}; body 头部: {r.text[:200]!r}")
+        raise CoklwError(f"签到接口返回非 JSON: {e}; body 头部: {r.text[:200]!r}") from e
+    if not isinstance(data, dict):
+        raise CoklwError(f"签到接口返回异常 JSON 类型({type(data).__name__}): {str(data)[:160]!r}")
     return data
 
 
-def _load_cookie_into_jar(client: httpx.Client, cookie_str: str) -> None:
+def _load_cookie_into_jar(
+    client: httpx.Client, cookie_str: str, *, base_url: str = BASE_URL
+) -> None:
     """把 'name=val; name2=val2' cookie 字符串塞进 client 的 cookie jar。
 
-    用 jar(而非静态 Cookie header)是为了:登录接口 Set-Cookie 能被自动捕获,
-    后续请求自动带上新 cookie。
+    domain 按 base_url 动态解析,防止站点换域名后 cookie 发不出去(v1.2.0 修复)。
     """
+    domain = urlparse(base_url).hostname or urlparse(DEFAULT_BASE_URL).hostname or ""
     for part in cookie_str.split(";"):
         part = part.strip()
         if not part or "=" not in part:
@@ -210,34 +316,35 @@ def _load_cookie_into_jar(client: httpx.Client, cookie_str: str) -> None:
         name, _, value = part.partition("=")
         name = name.strip()
         if name:
-            client.cookies.set(name, value.strip(), domain="coklw.net", path="/")
+            client.cookies.set(name, value.strip(), domain=domain, path="/")
 
 
 def do_login(
-    client: httpx.Client, account: str, password: str, logger: logging.Logger
+    client: httpx.Client,
+    account: str,
+    password: str,
+    logger: logging.Logger,
+    *,
+    base_url: str = BASE_URL,
+    deadline: float | None = None,
 ) -> None:
-    """账密登录兜底:cookie 失效/缺失时用 email + 密码重新登录换 wordpress_logged_in_* cookie。
-
-    流程(HAR 抓包还原):
-    1. GET 状态接口取登录 ``_nonce``(未登录态也返回)
-    2. POST ``admin-ajax.php?_nonce=<n>&action=<LOGIN_ACTION>&type=login``,
-       multipart 表单 ``email`` + ``pwd`` + ``type=login``
-    3. ``code==0`` 即成功;Set-Cookie 自动进 ``client.cookies``,调用方继续 fetch_status
-
-    不打印密码;仅日志登录后的用户名。
-    """
-    pre = fetch_status(client, logger, require_login=False)
+    """账密登录兜底:cookie 失效/缺失时用 email + 密码重新登录换 wordpress_logged_in_* cookie。"""
+    pre = fetch_status(client, logger, require_login=False, base_url=base_url, deadline=deadline)
     nonce = pre.get("_nonce")
     if not nonce:
         raise NonceMissingError("登录前取 _nonce 失败(状态接口无 _nonce)")
     url = (
-        f"{BASE_URL}{AJAX_PATH}"
+        f"{base_url}{AJAX_PATH}"
         f"?_nonce={nonce}&action={LOGIN_ACTION}&type={LOGIN_TYPE}"
     )
     logger.info("Cookie 无效/缺失,尝试账密登录…")
-    # multipart/form-data:files 用 (None, value) 表示普通文本字段(与抓包格式一致)
-    r = client.post(
+    r = _request_with_retry(
+        client,
+        "POST",
         url,
+        logger,
+        label="登录接口",
+        deadline=deadline,
         files={
             "email": (None, account),
             "pwd": (None, password),
@@ -245,15 +352,20 @@ def do_login(
         },
     )
     if r.status_code != 200:
-        raise LoginFailedError(f"登录接口 HTTP {r.status_code}: {r.text[:200]}")
+        raise LoginFailedError(_format_http_error("登录接口", r, base_url))
     try:
         data = r.json()
     except ValueError as e:
-        raise LoginFailedError(f"登录接口返回非 JSON: {e}; body: {r.text[:200]!r}")
-    if data.get("code") != 0:
-        msg = data.get("msg") or (data.get("data") or {}).get("msg") or str(data)[:160]
+        raise LoginFailedError(f"登录接口返回非 JSON: {e}; body: {r.text[:200]!r}") from e
+    if not isinstance(data, dict) or data.get("code") != 0:
+        msg = (
+            data.get("msg") or (data.get("data") or {}).get("msg") or str(data)[:160]
+            if isinstance(data, dict)
+            else str(data)[:160]
+        )
+        code = data.get("code") if isinstance(data, dict) else type(data).__name__
         raise LoginFailedError(
-            f"账密登录失败: code={data.get('code')}, msg={msg!r}(请检查账号/密码)"
+            f"账密登录失败: code={code}, msg={msg!r}(请检查账号/密码)"
         )
     user = (data.get("data") or {}).get("user") or {}
     logger.info(f"账密登录成功: {user.get('name') or account}")
@@ -265,16 +377,22 @@ def do_login(
 
 def run(config: dict, context: Any) -> RunResult:
     logger: logging.Logger = context.logger
-    cookie = (config.get("cookie") or "").strip()
+    # dry-run 短路(上传/在线编辑校验时 run_id=0 instance_id=0,无真实凭证)
+    if context.run_id == 0 and context.instance_id == 0:
+        return RunResult(success=True, message="dry-run OK")
+
+    try:
+        base_url = _normalize_base_url(config.get("base_url"))
+        cookie = _sanitize_cookie(config.get("cookie"))
+    except CoklwError as e:
+        logger.error(f"配置校验失败: {e}")
+        return RunResult(success=False, message=str(e))
+
     account = (config.get("account") or "").strip()
     password = (config.get("password") or "").strip()
     has_creds = bool(account and password)
     delay = int(config.get("random_delay_sec", 0) or 0)
-    ua = (
-        config.get("user_agent")
-        or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-           "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0"
-    )
+    ua = _sanitize_ua(config.get("user_agent"))
     skip_if_signed = bool(config.get("skip_if_signed", True))
 
     # 1) 至少要有 cookie 或 账号+密码 之一
@@ -283,10 +401,14 @@ def run(config: dict, context: Any) -> RunResult:
         logger.error(msg)
         return RunResult(success=False, message=msg)
 
-    # 2) 随机延迟(避开固定时刻被识别为机器人)
-    # ⚠️ Sanity check:防止 delay > timeout_sec - 60 → 必被主程序 SIGTERM 杀掉
-    # 实际签到约需 5-15s,留 60s 余量足够;cap 后 warn 提示用户调实例 timeout
-    instance_timeout = int(getattr(context, "timeout_sec", 0) or 0)
+    # 2) 随机延迟(manual 手动触发跳过延迟;scheduled 按 timeout_sec 兜底 cap)
+    trigger_type = str(getattr(context, "trigger_type", "scheduled") or "scheduled")
+    if trigger_type == "manual" and delay > 0:
+        logger.info(f"trigger_type=manual → 跳过 random_delay({delay}s)立即开始")
+        delay = 0
+
+    instance_timeout = int(getattr(context, "timeout_sec", None) or 0)
+    deadline = (time.monotonic() + instance_timeout - 10) if instance_timeout > 20 else None
     if instance_timeout > 0 and delay > instance_timeout - 60:
         original_delay = delay
         delay = max(0, instance_timeout - 60)
@@ -302,7 +424,6 @@ def run(config: dict, context: Any) -> RunResult:
             logger.info(
                 f"随机延迟 {sleep_sec} 秒后开始签到(配置上限 {delay}s)..."
             )
-            # 长延迟期间用 chunked sleep,便于上层可捕获 SIGTERM 中断
             _chunked_sleep(sleep_sec)
         else:
             logger.info("随机延迟掷骰得 0 秒,立即开始签到")
@@ -311,15 +432,15 @@ def run(config: dict, context: Any) -> RunResult:
 
     headers = {
         "User-Agent": ua,
-        "Referer": f"{BASE_URL}/",
-        "Origin": BASE_URL,
+        "Referer": f"{base_url}/",
+        "Origin": base_url,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "X-Requested-With": "XMLHttpRequest",
     }
 
-    # HTTP 超时:留 10s 余量给主程序的整体 timeout_sec
-    http_timeout = max(10, min(int(getattr(context, "timeout_sec", 30)) - 10, 60))
+    raw_timeout = int(getattr(context, "timeout_sec", None) or 30)
+    http_timeout = max(10, min(raw_timeout - 10, 60))
 
     try:
         with httpx.Client(
@@ -328,27 +449,26 @@ def run(config: dict, context: Any) -> RunResult:
             timeout=http_timeout,
             http2=False,  # 避免 cloudflare 偶发 H2 SETTINGS 异常
         ) as client:
-            # 把用户提供的 cookie(若有)载入 jar(而非静态 header,便于登录后自动更新)
             if cookie:
-                _load_cookie_into_jar(client, cookie)
+                _load_cookie_into_jar(client, cookie, base_url=base_url)
 
             # 3) 拉状态;cookie 失效/缺失且配了账密 → 账密登录后重试
             try:
-                status = fetch_status(client, logger, require_login=True)
-            except NotLoggedInError:
+                status = fetch_status(client, logger, require_login=True, base_url=base_url, deadline=deadline)
+            except NotLoggedInError as e:
                 if not has_creds:
                     raise CoklwError(
                         "Cookie 已失效或缺失,且未配置账号+密码,无法自动登录;"
                         "请更新 Cookie,或填写账号+密码启用自动登录兜底"
-                    )
-                do_login(client, account, password, logger)
-                # 登录后重新取状态(此时应已登录 + 拿到新 nonce)
-                status = fetch_status(client, logger, require_login=True)
+                    ) from e
+                do_login(client, account, password, logger, base_url=base_url, deadline=deadline)
+                status = fetch_status(client, logger, require_login=True, base_url=base_url, deadline=deadline)
 
             nonce = status["_nonce"]
-            user_name = (status.get("user") or {}).get("name") or "<unknown>"
-            point = (status.get("user") or {}).get("point")
-            logger.info(f"已登录: {user_name} (积分={point}, nonce={nonce[:8]}...)")
+            user_obj = status.get("user") or {}
+            user_name = user_obj.get("name") or "<unknown>"
+            point = user_obj.get("point")
+            logger.info(f"已登录: {user_name} (站点={base_url}, 积分={point}, nonce={nonce[:8]}...)")
 
             signed_now = _is_signed(status)
             if signed_now is True and skip_if_signed:
@@ -360,6 +480,7 @@ def run(config: dict, context: Any) -> RunResult:
                         "already_signed": True,
                         "user": user_name,
                         "point": point,
+                        "base_url": base_url,
                     },
                 )
             if signed_now is None:
@@ -368,7 +489,7 @@ def run(config: dict, context: Any) -> RunResult:
                 )
 
             # 4) 调签到
-            sign_resp = do_sign(client, nonce, logger)
+            sign_resp = do_sign(client, nonce, logger, base_url=base_url, deadline=deadline)
             code = sign_resp.get("code")
             msg = sign_resp.get("msg") or ""
             logger.info(f"签到接口响应: code={code}, msg={msg!r}")
@@ -381,11 +502,11 @@ def run(config: dict, context: Any) -> RunResult:
                         "already_signed": False,
                         "user": user_name,
                         "point": point,
+                        "base_url": base_url,
                         "response": sign_resp,
                     },
                 )
 
-            # code==0 但 msg 含"已签到"也算成功(防御性)
             if code == 0 and ("已签" in msg or "签过" in msg):
                 return RunResult(
                     success=True,
@@ -394,19 +515,18 @@ def run(config: dict, context: Any) -> RunResult:
                         "already_signed": True,
                         "user": user_name,
                         "point": point,
+                        "base_url": base_url,
                         "response": sign_resp,
                     },
                 )
 
-            # 其余 code != 0 或 msg 异常
             return RunResult(
                 success=False,
                 message=f"签到失败: code={code}, msg={msg!r}",
-                data={"response": sign_resp},
+                data={"response": sign_resp, "base_url": base_url},
             )
 
     except CoklwError as e:
-        # 已知业务错误,转成 RunResult.failure 不抛异常
         logger.error(f"业务错误: {e}")
         return RunResult(success=False, message=str(e))
     except httpx.HTTPError as e:
@@ -415,7 +535,6 @@ def run(config: dict, context: Any) -> RunResult:
             success=False,
             message=f"网络错误({type(e).__name__}): {e}",
         )
-    # 其余意外异常不捕获,让 sandbox runner 转成 status=error
 
 
 def _chunked_sleep(total_sec: int, chunk: int = 30) -> None:
@@ -432,13 +551,9 @@ def _chunked_sleep(total_sec: int, chunk: int = 30) -> None:
 
 if __name__ == "__main__":
     """用法:
-        # 推荐:把 cookie 放环境变量,避免命令行历史泄漏
-        $env:COKLW_COOKIE="wordpress_logged_in_xxx=yyy; wordpress_sec_xxx=zzz"
+        $env:COKLW_ACCOUNT="you@example.com"; $env:COKLW_PASSWORD="***"
         python main.py
-
-        # 或者直接给完整 JSON config(覆盖所有字段):
-        $env:COKLW_CONFIG='{"cookie":"...","random_delay_sec":0,"skip_if_signed":true}'
-        python main.py
+        # 或 $env:COKLW_COOKIE="wordpress_logged_in_xxx=yyy"
     """
     logging.basicConfig(
         level=logging.DEBUG if os.environ.get("COKLW_DEBUG") else logging.INFO,
@@ -448,8 +563,8 @@ if __name__ == "__main__":
 
     @dataclass
     class _LocalContext:
-        run_id: int = 0
-        instance_id: int = 0
+        run_id: int = 1
+        instance_id: int = 1
         instance_name: str = "local-test"
         script_slug: str = "coklw"
         script_dir: str = os.path.dirname(os.path.abspath(__file__))
@@ -462,7 +577,6 @@ if __name__ == "__main__":
         def notify(self, title: str, body: str = "", level: str = "info") -> None:
             self.logger.info(f"[notify {level}] {title}: {body}")
 
-    # 加载 config:优先 COKLW_CONFIG(JSON),否则用零散环境变量拼一个
     raw_cfg = os.environ.get("COKLW_CONFIG")
     if raw_cfg:
         try:
@@ -473,9 +587,13 @@ if __name__ == "__main__":
     else:
         cfg = {
             "cookie": os.environ.get("COKLW_COOKIE", ""),
+            "account": os.environ.get("COKLW_ACCOUNT", ""),
+            "password": os.environ.get("COKLW_PASSWORD", ""),
             "random_delay_sec": int(os.environ.get("COKLW_DELAY", "0") or 0),
             "skip_if_signed": os.environ.get("COKLW_SKIP_IF_SIGNED", "1") not in ("0", "false", "False"),
         }
+        if os.environ.get("COKLW_BASE_URL"):
+            cfg["base_url"] = os.environ["COKLW_BASE_URL"]
         if os.environ.get("COKLW_UA"):
             cfg["user_agent"] = os.environ["COKLW_UA"]
 

@@ -190,12 +190,51 @@ def test_dry_run_short_circuit():
     assert "dry-run" in result.message
 
 
+def test_parse_user_info_upgraded_rank_classes():
+    """v1.1.0: 升级后 class 变为 PowerUser_Name/CrazyUser_Name 等也能正确提取用户名。"""
+    cb = load_cb_module()
+    html = (
+        "<a class='EliteUser_Name' href='https://cyanbug.net/userdetails.php?id=9999'>"
+        "<b>vipuser</b></a>"
+    )
+    info = cb._parse_user_info(html)
+    assert info["user_id"] == 9999
+    assert info["username"] == "vipuser"
+
+
+def test_fetch_index_retries_transient_521(monkeypatch):
+    """生产曾遇 4 次 HTTP 521/500 断签:v1.1.0 对瞬时 521 自动退避重试。"""
+    import httpx
+    cb = load_cb_module()
+    monkeypatch.setattr(cb.time, "sleep", lambda _s: None)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(521, text="Web server is down", request=request)
+        return httpx.Response(200, text=INDEX_NOT_SIGNED, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        html = cb.fetch_index(client, logging.getLogger("t"))
+    assert calls["n"] == 2
+    assert "tester" in html
+
+
+def test_sanitize_cookie_handles_prefix_and_non_ascii():
+    import pytest
+    cb = load_cb_module()
+    assert cb._sanitize_cookie("Cookie: c_secure_pass=ok123\r\n") == "c_secure_pass=ok123"
+    with pytest.raises(cb.CookieMissingError):
+        cb._sanitize_cookie("c_secure_pass=非法中文")
+
+
 # ---- manifest 契约 ----
 
 def test_manifest_parses_and_fields():
     data = yaml.safe_load(CB_MANIFEST.read_text(encoding="utf-8"))
     assert data["slug"] == "cyanbug"
-    assert data["version"] == "1.0.0"
+    assert tuple(int(x) for x in str(data["version"]).split(".")) >= (1, 1, 0)
     assert data["icon"] == "icon.svg"
     keys = [f["key"] for f in data["fields"]]
     assert keys == ["cookie", "random_delay_sec", "user_agent", "skip_if_signed"]

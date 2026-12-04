@@ -12,8 +12,14 @@
    - 响应主体含 `<h2>签到失败</h2>` 或其它错误 → failure(透传 HTML 摘录)
 3. 解析连续签到天数 + 排名 + 总次数填入 RunResult.data
 
-接口常量从 HAR(`D:\\PTFans.har`)实抓提取。
+v1.1.0 维护修复:
+- 修复 RE_USERNAME 写死 User_Name 导致用户升级后(PowerUser_Name 等)每天解析为 <unknown> 的线上真 Bug
+- 对源站瞬时 500/502/503/504/520-525 与网络传输异常增加有界退避重试(绝不重试 CF 拦截页)
+- Cookie 改由 CookieJar 加载(保留服务端 Set-Cookie)并清洗误粘的 Cookie: 前缀/换行/非 ASCII 字符
+- 修复 4c 防御性成功分支漏掉 **sign_result,以及 __main__ run_id=0 永远触发 dry-run 短路的 Bug
+- 重定向至 login.php 直接判为 NotLoggedInError;兜底 manual 触发跳延迟与 timeout_sec=None
 
+接口常量从 HAR(`D:\\PTFans.har`)实抓提取。
 主程序契约:见 `进度/设计/后端架构.md` § 3.3;
 本文件可独立用 `python main.py` 测试,见底部 `__main__` 块。
 """
@@ -28,6 +34,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -42,17 +49,19 @@ ATTENDANCE_PATH = "/attendance.php"
 # 必需 cookie 名(NexusPHP 登录态核心 cookie)
 REQUIRED_COOKIE = "c_secure_pass"
 
-# HTML 解析模式 ——
-# 顶部用户区已签 / 未签的链接文本
+# 允许自动重试的瞬时服务端状态码(先检查是否为 CF 拦截页,绝不重试 CF 挑战或 403/429)
+RETRYABLE_STATUS_CODES = frozenset({500, 502, 503, 504, 520, 521, 522, 523, 524, 525})
+RETRY_BACKOFFS_SEC = (3, 10)
+
+# HTML 解析模式(统一兼容单双引号与属性顺序)
 RE_SIGNED_TODAY = re.compile(
-    r'<a[^>]*href="attendance\.php"[^>]*>\s*\[签到已得\s*([\d.]+)[^]]*\]\s*</a>',
+    r'<a[^>]*href=["\'][^"\']*attendance\.php["\'][^>]*>\s*\[签到已得\s*([\d.]+)[^]]*\]\s*</a>',
     re.IGNORECASE,
 )
 RE_NOT_SIGNED = re.compile(
-    r'<a[^>]*href="attendance\.php"[^>]*>\s*\[签到得魔力\]\s*</a>',
+    r'<a[^>]*href=["\'][^"\']*attendance\.php["\'][^>]*>\s*\[签到得魔力\]\s*</a>',
     re.IGNORECASE,
 )
-# attendance.php 响应:签到成功 H2 + 主体段
 RE_SIGN_OK_H2 = re.compile(r'<h2[^>]*>\s*签到成功\s*</h2>', re.IGNORECASE)
 RE_SIGN_FAIL_H2 = re.compile(r'<h2[^>]*>\s*签到失败\s*</h2>', re.IGNORECASE)
 RE_GAIN_BONUS = re.compile(
@@ -71,31 +80,34 @@ RE_TODAY_RANK = re.compile(
     r'今日签到排名[:：]\s*<b[^>]*>\s*(\d+)\s*</b>',
     re.IGNORECASE,
 )
-# 顶部用户区(用于 _parse_user_info 抽用户名;基于 HAR 样本,可能某些主题不匹配)
+# 顶部用户区用户名:兼容任意等级 class(*_Name,如 PowerUser_Name/CrazyUser_Name/NexusMaster_Name)与单双引号/属性顺序
 RE_USERNAME = re.compile(
-    r'href="[^"]*userdetails\.php\?id=(\d+)[^"]*"[^>]*class="?User_Name"?[^>]*>\s*<b>([^<]+)</b>',
+    r'<a[^>]*href=["\'][^"\']*userdetails\.php\?id=(\d+)[^"\']*["\'][^>]*'
+    r'class=["\']?[A-Za-z0-9_-]*_Name["\']?[^>]*>\s*(?:<b[^>]*>)?([^<]+)(?:</b>)?\s*</a>',
+    re.IGNORECASE,
+)
+RE_USERNAME_CLASS_FIRST = re.compile(
+    r'<a[^>]*class=["\']?[A-Za-z0-9_-]*_Name["\']?[^>]*'
+    r'href=["\'][^"\']*userdetails\.php\?id=(\d+)[^"\']*["\'][^>]*>\s*(?:<b[^>]*>)?([^<]+)(?:</b>)?\s*</a>',
+    re.IGNORECASE,
+)
+RE_USERNAME_FALLBACK = re.compile(
+    r'<a[^>]*href=["\'][^"\']*userdetails\.php\?id=(\d+)[^"\']*["\'][^>]*>\s*<b[^>]*>([^<]+)</b>\s*</a>',
     re.IGNORECASE,
 )
 RE_BONUS_VALUE = re.compile(
     r"魔力值\s*</font>\s*\[<a[^>]*>使用</a>\]\s*[:：]?\s*([\d.,]+)",
     re.IGNORECASE,
 )
-# 2026-05-18 hotfix:登录态宽松判定。
-# 原因:RE_USERNAME 太严格(必须 class="User_Name"),不同 NexusPHP 主题
-#       (BambooGreen 等)用的 class 名不一样 → 已登录页面被误判为未登录。
-# 修法:只要含 userdetails.php?id=<数字> 或 logout 链接 = 登录态信号。
-#       PT 站首页通常没指向"其它用户"的 userdetails 链接,该判定足够准确。
 RE_LOGGED_IN_HINT = re.compile(
-    r'(href="[^"]*userdetails\.php\?id=\d+|href="[^"]*logout\.php)',
+    r'(href=["\'][^"\']*userdetails\.php\?id=\d+|href=["\'][^"\']*logout\.php)',
     re.IGNORECASE,
 )
-# 未登录态(NexusPHP 通常会跳到 login.php 或显示 takelogin 表)
 RE_LOGIN_FORM = re.compile(
-    r'<form[^>]*action\s*=\s*"[^"]*takelogin\.php"',
+    r'<form[^>]*action\s*=\s*["\'][^"\']*takelogin\.php["\']',
     re.IGNORECASE,
 )
 
-# 已签到 message 关键词(防御性:即便走到 attendance.php 也可能返回"今日已签")
 SIGNED_ALREADY_KEYWORDS = (
     "您今天已经签过到了",
     "您今天已签到",
@@ -128,11 +140,11 @@ class PTFansError(Exception):
 
 
 class CookieMissingError(PTFansError):
-    """cookie 字段为空 / 缺关键 c_secure_pass。"""
+    """cookie 字段为空 / 格式非法 / 缺关键 c_secure_pass。"""
 
 
 class NotLoggedInError(PTFansError):
-    """index 页面无用户名 + 看到 takelogin form,cookie 过期。"""
+    """index 页面无用户名 + 看到 takelogin form 或重定向至 login.php,cookie 过期。"""
 
 
 class CloudflareBlockError(PTFansError):
@@ -143,18 +155,63 @@ class CloudflareBlockError(PTFansError):
 # 工具函数
 # ---------------------------------------------------------------------------
 
+def _sanitize_cookie(raw: str | None) -> str:
+    """清洗 cookie:自动剥除 Cookie: 前缀与换行,拦截非 ASCII 字符防 httpx 编码崩溃。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("cookie:"):
+        text = text.split(":", 1)[1].strip()
+    text = text.replace("\r", "").replace("\n", "").strip()
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise CookieMissingError(
+            "Cookie 含非 ASCII 字符(可能误粘了中文或全角符号),请重新从浏览器 DevTools 复制纯英文 cookie"
+        ) from exc
+    return text
+
+
+def _sanitize_ua(raw: str | None) -> str:
+    default_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0"
+    )
+    text = (raw or "").replace("\r", "").replace("\n", "").strip()
+    if not text:
+        return default_ua
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        return default_ua
+    return text
+
+
 def _validate_cookie(cookie: str) -> None:
     """简单校验 cookie 字符串是否包含必需的 c_secure_pass。"""
-    if not cookie or not cookie.strip():
+    cleaned = _sanitize_cookie(cookie)
+    if not cleaned:
         raise CookieMissingError(
             "Cookie 字段为空,请按字段说明从浏览器复制 cookie 字符串"
         )
-    # 必须有 c_secure_pass(NexusPHP 唯一登录态 cookie)
-    if REQUIRED_COOKIE not in cookie:
+    if REQUIRED_COOKIE not in cleaned:
         raise CookieMissingError(
             f"Cookie 字符串中未找到 `{REQUIRED_COOKIE}=...` 项,"
             "请确保从浏览器 DevTools → Application → Cookies 复制了登录后的 cookie"
         )
+
+
+def _load_cookie_into_jar(client: httpx.Client, cookie_str: str) -> None:
+    """将 cookie 装入 CookieJar,便于后续请求自动携带服务端 Set-Cookie。"""
+    domain = urlparse(BASE_URL).hostname or "ptfans.cc"
+    for part in cookie_str.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, _, value = part.partition("=")
+        name = name.strip()
+        if name:
+            client.cookies.set(name, value.strip(), domain=domain, path="/")
 
 
 def _detect_cloudflare_challenge(html: str, status_code: int) -> None:
@@ -176,10 +233,12 @@ def _detect_cloudflare_challenge(html: str, status_code: int) -> None:
 def _parse_user_info(html: str) -> dict[str, Any]:
     """从 index/attendance 页 HTML 提取用户名 + ID + 魔力值。"""
     info: dict[str, Any] = {}
-    m = RE_USERNAME.search(html)
-    if m:
-        info["user_id"] = int(m.group(1))
-        info["username"] = m.group(2).strip()
+    for pattern in (RE_USERNAME, RE_USERNAME_CLASS_FIRST, RE_USERNAME_FALLBACK):
+        m = pattern.search(html)
+        if m:
+            info["user_id"] = int(m.group(1))
+            info["username"] = m.group(2).strip()
+            break
     m = RE_BONUS_VALUE.search(html)
     if m:
         try:
@@ -190,11 +249,7 @@ def _parse_user_info(html: str) -> dict[str, Any]:
 
 
 def _check_signed_status(html: str) -> tuple[bool | None, float | None]:
-    """判断顶部用户栏是已签 / 未签。
-
-    返回 (signed: True/False/None, today_bonus: float | None)。
-    None 表示页面里两种字样都没找到(可能未登录或页面变化)。
-    """
+    """判断顶部用户栏是已签 / 未签。"""
     m = RE_SIGNED_TODAY.search(html)
     if m:
         try:
@@ -207,12 +262,7 @@ def _check_signed_status(html: str) -> tuple[bool | None, float | None]:
 
 
 def _check_logged_in(html: str) -> bool:
-    """页面有 userdetails/logout 链接即视为已登录;若看到 takelogin form 则一定未登录。
-
-    2026-05-18 hotfix:原来用 RE_USERNAME 太严格(要求 class="User_Name"),不同
-    主题(BambooGreen 等)class 名不同 → 已登录页面被误判未登录。
-    现用 RE_LOGGED_IN_HINT 宽松匹配(userdetails.php?id=<数字> 或 logout 链接)。
-    """
+    """页面有 userdetails/logout 链接即视为已登录;若看到 takelogin form 则一定未登录。"""
     if RE_LOGIN_FORM.search(html):
         return False
     return bool(RE_LOGGED_IN_HINT.search(html))
@@ -244,31 +294,83 @@ def _signed_already_in_text(html: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# HTTP 调用
+# HTTP 调用(带瞬时 5xx/52x 与传输异常有界重试)
 # ---------------------------------------------------------------------------
 
-def fetch_index(client: httpx.Client, logger: logging.Logger) -> str:
+def _get_with_retry(
+    client: httpx.Client,
+    url: str,
+    logger: logging.Logger,
+    *,
+    label: str,
+    deadline: float | None = None,
+) -> httpx.Response:
+    """发送 GET 请求;仅对非 CF 挑战的瞬时 5xx/52x 及网络传输异常做最多 3 次退避重试。"""
+    max_attempts = 1 + len(RETRY_BACKOFFS_SEC)
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            r = client.get(url)
+        except httpx.TransportError as exc:
+            last_exc = exc
+            if attempt >= max_attempts:
+                raise
+            wait = RETRY_BACKOFFS_SEC[attempt - 1]
+            if deadline is not None and time.monotonic() + wait + 5 > deadline:
+                raise
+            logger.warning(
+                f"{label} 网络抖动({type(exc).__name__}: {exc}),{wait}s 后第 {attempt + 1}/{max_attempts} 次重试..."
+            )
+            time.sleep(wait)
+            continue
+
+        _detect_cloudflare_challenge(r.text, r.status_code)
+        if r.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts:
+            wait = RETRY_BACKOFFS_SEC[attempt - 1]
+            if deadline is not None and time.monotonic() + wait + 5 > deadline:
+                return r
+            logger.warning(
+                f"{label} 瞬时 HTTP {r.status_code},{wait}s 后第 {attempt + 1}/{max_attempts} 次重试..."
+            )
+            time.sleep(wait)
+            continue
+        return r
+    assert last_exc is not None
+    raise last_exc
+
+
+def fetch_index(
+    client: httpx.Client, logger: logging.Logger, *, deadline: float | None = None
+) -> str:
     """GET /index.php,返回 HTML;失败抛 PTFansError。"""
     url = f"{BASE_URL}{INDEX_PATH}"
     logger.debug(f"GET index {url}")
-    r = client.get(url)
-    _detect_cloudflare_challenge(r.text, r.status_code)
+    r = _get_with_retry(client, url, logger, label="首页", deadline=deadline)
     if r.status_code != 200:
         raise PTFansError(
             f"首页 HTTP {r.status_code}: {r.text[:200]!r}"
         )
+    if "login.php" in str(r.url).lower():
+        raise NotLoggedInError(
+            "首页重定向至 login.php,cookie 已过期 — 请重新登录 ptfans.cc 复制 c_secure_pass"
+        )
     return r.text
 
 
-def fetch_attendance(client: httpx.Client, logger: logging.Logger) -> str:
+def fetch_attendance(
+    client: httpx.Client, logger: logging.Logger, *, deadline: float | None = None
+) -> str:
     """GET /attendance.php(此请求即触发签到),返回 HTML。"""
     url = f"{BASE_URL}{ATTENDANCE_PATH}"
     logger.debug(f"GET attendance {url}")
-    r = client.get(url)
-    _detect_cloudflare_challenge(r.text, r.status_code)
+    r = _get_with_retry(client, url, logger, label="签到接口", deadline=deadline)
     if r.status_code != 200:
         raise PTFansError(
             f"签到接口 HTTP {r.status_code}: {r.text[:200]!r}"
+        )
+    if "login.php" in str(r.url).lower():
+        raise NotLoggedInError(
+            "签到接口重定向至 login.php,cookie 已过期 — 请重新登录 ptfans.cc 复制 c_secure_pass"
         )
     return r.text
 
@@ -279,28 +381,30 @@ def fetch_attendance(client: httpx.Client, logger: logging.Logger) -> str:
 
 def run(config: dict, context: Any) -> RunResult:
     logger: logging.Logger = context.logger
-    # dry-run 短路（上传/在线编辑校验时 run_id=0 instance_id=0，无真实凭证）
+    # dry-run 短路(上传/在线编辑校验时 run_id=0 instance_id=0,无真实凭证)
     if context.run_id == 0 and context.instance_id == 0:
         return RunResult(success=True, message="dry-run OK")
-    cookie = (config.get("cookie") or "").strip()
+
     delay = int(config.get("random_delay_sec", 0) or 0)
-    ua = (
-        config.get("user_agent")
-        or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-           "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0"
-    )
+    ua = _sanitize_ua(config.get("user_agent"))
     skip_if_signed = bool(config.get("skip_if_signed", True))
 
-    # 1) cookie 基本校验
+    # 1) cookie 清洗 + 校验
     try:
+        cookie = _sanitize_cookie(config.get("cookie"))
         _validate_cookie(cookie)
     except CookieMissingError as e:
         logger.error(f"Cookie 校验失败: {e}")
         return RunResult(success=False, message=str(e))
 
-    # 2) 随机延迟(避开固定时刻被识别为机器人)
-    # ⚠️ Sanity check:防止 delay > timeout_sec - 60 → 必被主程序 SIGTERM 杀掉
-    instance_timeout = int(getattr(context, "timeout_sec", 0) or 0)
+    # 2) 随机延迟(manual 跳过延迟;scheduled 按 timeout_sec 兜底 cap)
+    trigger_type = str(getattr(context, "trigger_type", "scheduled") or "scheduled")
+    if trigger_type == "manual" and delay > 0:
+        logger.info(f"trigger_type=manual → 跳过 random_delay({delay}s)立即开始")
+        delay = 0
+
+    instance_timeout = int(getattr(context, "timeout_sec", None) or 0)
+    deadline = (time.monotonic() + instance_timeout - 10) if instance_timeout > 20 else None
     if instance_timeout > 0 and delay > instance_timeout - 60:
         original_delay = delay
         delay = max(0, instance_timeout - 60)
@@ -331,14 +435,10 @@ def run(config: dict, context: Any) -> RunResult:
         ),
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Upgrade-Insecure-Requests": "1",
-        "Cookie": cookie,
     }
 
-    # HTTP 超时:取实例 timeout 与 60 之间的最小值,留 10s 余量
-    http_timeout = max(15, min(
-        max(15, int(getattr(context, "timeout_sec", 30)) - 10),
-        60,
-    ))
+    raw_timeout = int(getattr(context, "timeout_sec", None) or 30)
+    http_timeout = max(15, min(max(15, raw_timeout - 10), 60))
 
     try:
         with httpx.Client(
@@ -347,8 +447,10 @@ def run(config: dict, context: Any) -> RunResult:
             timeout=http_timeout,
             http2=False,  # 避免 Cloudflare 偶发 H2 SETTINGS 异常
         ) as client:
+            _load_cookie_into_jar(client, cookie)
+
             # 3) 拉 index 判断登录态 + 已签状态
-            index_html = fetch_index(client, logger)
+            index_html = fetch_index(client, logger, deadline=deadline)
 
             if not _check_logged_in(index_html):
                 raise NotLoggedInError(
@@ -395,7 +497,7 @@ def run(config: dict, context: Any) -> RunResult:
                 logger.info("首页显示今日未签到,继续访问 attendance.php")
 
             # 4) 触发签到
-            att_html = fetch_attendance(client, logger)
+            att_html = fetch_attendance(client, logger, deadline=deadline)
             att_user_info = _parse_user_info(att_html)
             sign_result = _parse_sign_result(att_html)
             logger.debug(f"签到响应解析: {sign_result}")
@@ -428,7 +530,7 @@ def run(config: dict, context: Any) -> RunResult:
                     },
                 )
 
-            # 4b) 防御性:NexusPHP 偶尔 attendance.php 走二次访问会回 "您今天已经签到了" 文案
+            # 4b) 防御性:attendance.php 返回"今日已签"文案
             if _signed_already_in_text(att_html):
                 logger.info("attendance.php 返回'今日已签'文案,作为已签到处理")
                 return RunResult(
@@ -442,7 +544,7 @@ def run(config: dict, context: Any) -> RunResult:
                     },
                 )
 
-            # 4c) 防御性:再看 index 顶部是否被 attendance 请求更新(已变成已签状态)
+            # 4c) 防御性:看顶部是否已被更新为已签状态
             signed_after, today_gain_after = _check_signed_status(att_html)
             if signed_after is True:
                 logger.info(
@@ -458,12 +560,12 @@ def run(config: dict, context: Any) -> RunResult:
                         "user_id": att_user_info.get("user_id", user_id),
                         "bonus": att_user_info.get("bonus", bonus_now),
                         "today_gain": today_gain_after,
+                        **sign_result,
                     },
                 )
 
-            # 4d) 失败 H2 或其它情况
+            # 4d) 失败 H2
             if RE_SIGN_FAIL_H2.search(att_html):
-                # 抽 h2 后第一段文字作为 message
                 m = re.search(
                     r"<h2[^>]*>签到失败</h2>\s*(?:<[^>]+>\s*)*([^<]{0,300})",
                     att_html,
@@ -476,7 +578,7 @@ def run(config: dict, context: Any) -> RunResult:
                     data={"html_excerpt": att_html[:500]},
                 )
 
-            # 4e) 兜底:HTML 解析不出任何已知 marker
+            # 4e) 兜底
             return RunResult(
                 success=False,
                 message=(
@@ -495,7 +597,6 @@ def run(config: dict, context: Any) -> RunResult:
             success=False,
             message=f"网络错误({type(e).__name__}): {e}",
         )
-    # 其余未捕获异常让 sandbox runner 转成 status=error(traceback 进 stderr)
 
 
 def _chunked_sleep(total_sec: int, chunk: int = 30) -> None:
@@ -511,15 +612,6 @@ def _chunked_sleep(total_sec: int, chunk: int = 30) -> None:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    """用法:
-        # 推荐:把 cookie 放环境变量,避免命令行历史泄漏
-        $env:PTFANS_COOKIE="c_secure_pass=eyJ1c..."
-        python main.py
-
-        # 或者直接给完整 JSON config:
-        $env:PTFANS_CONFIG='{"cookie":"...","random_delay_sec":0,"skip_if_signed":true}'
-        python main.py
-    """
     logging.basicConfig(
         level=logging.DEBUG if os.environ.get("PTFANS_DEBUG") else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -528,8 +620,8 @@ if __name__ == "__main__":
 
     @dataclass
     class _LocalContext:
-        run_id: int = 0
-        instance_id: int = 0
+        run_id: int = 1
+        instance_id: int = 1
         instance_name: str = "local-test"
         script_slug: str = "ptfans"
         script_dir: str = os.path.dirname(os.path.abspath(__file__))
@@ -544,7 +636,6 @@ if __name__ == "__main__":
         def notify(self, title: str, body: str = "", level: str = "info") -> None:
             self.logger.info(f"[notify {level}] {title}: {body}")
 
-    # 加载 config:优先 PTFANS_CONFIG(JSON),否则用零散环境变量拼一个
     raw_cfg = os.environ.get("PTFANS_CONFIG")
     if raw_cfg:
         try:
