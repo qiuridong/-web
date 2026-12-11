@@ -1,21 +1,8 @@
 /**
- * <UploadScriptDialog> — 上传脚本目录 / zip(MVP-5 主流程)
+ * <UploadScriptDialog> — 脚本包上传与远端 URL 导入弹窗
  *
- * 设计契约:`进度/设计/Web脚本编辑器.md` § 3.2(上传 Dialog wireframe)+ § 3.4(UX)。
- *
- * 三态:
- *   - 选择文件态:Drop Zone + 表单(slug / force / dry_run)
- *   - 上传中态:Progress Bar + spinner + "取消"
- *   - 完成态:成功面板 / 失败面板(失败可"重试"回退到选择态)
- *
- * 与后端契约:
- *   - 单 .zip → POST application/zip
- *   - 多文件 / 文件夹 → POST multipart/form-data(每个 part 用 webkitRelativePath 作 filename)
- *
- * 错误处理:
- *   - 422 / 409 / 413 等业务错误 → 红色错误面板 + 错误文本(从 detail / message 抽)
- *   - 不再 toast(避免局部错误 + 全局 toast 双 ping)
- *   - 网络层错误 → 同上面板,提示"检查后端是否运行"
+ * 支持本地文件夹 / .zip 拖拽上传与脚本货架 URL 一键导入，上传前在客户端预检必填文件、
+ * manifest.yaml 格式以及脚本包体积配额（整包 ≤ 5 MiB、单文件 ≤ 2 MiB、条目数 ≤ 500）。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
@@ -72,6 +59,15 @@ import { cn } from '@/lib/utils';
 
 import { ScriptDevGuideSheet } from './ScriptDevGuideSheet';
 
+// ============ 脚本包四端统一体积与条目上限契约 ============
+
+/** 脚本包总字节数上限：5 MiB */
+export const MAX_ZIP_TOTAL_BYTES = 5 * 1024 * 1024;
+/** 脚本包内单文件字节数上限：2 MiB */
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+/** 脚本包最大文件条目数：500 */
+export const MAX_ZIP_ENTRIES = 500;
+
 // ============ 上传前的文件清单解析 ============
 
 interface ManifestSummary {
@@ -82,51 +78,101 @@ interface ManifestSummary {
 }
 
 interface FileAnalysis {
-  /** 每个 required file 的存在状态(present / missing) */
+  /** 每个必填/可选标准文件的存在状态 */
   checklist: Record<string, 'present' | 'missing'>;
-  /** manifest.yaml 解析摘要,失败为 null */
+  /** manifest.yaml 解析摘要，失败为 null */
   manifestSummary: ManifestSummary | null;
-  /** yaml 解析错误(若有) */
+  /** YAML 解析错误信息（若有） */
   yamlError: string | null;
-  /** 是否检测到 .py 主入口外的额外 .py 文件(纯展示,无校验意义) */
+  /** 除 main.py 外的额外 Python 模块数量 */
   extraPyCount: number;
+  /** 包内实际文件条目总数 */
+  entryCount: number;
+  /** 包内文件解压后总字节数 */
+  totalBytes: number;
+  /** 违反四端体积或条目数契约的错误列表 */
+  limitErrors: string[];
+}
+
+/** 读取 JSZip 条目的解压后真实字节长度，无内部元信息时回退读取字节数组 */
+async function readZipEntrySize(entry: JSZip.JSZipObject): Promise<number> {
+  if ('_data' in entry && entry._data && typeof entry._data === 'object' && 'uncompressedSize' in entry._data) {
+    const size = entry._data.uncompressedSize;
+    if (typeof size === 'number' && size >= 0) return size;
+  }
+  return (await entry.async('uint8array')).byteLength;
 }
 
 /**
- * 解析上传的 zip 或文件夹,返回文件清单 + manifest 摘要。
- *
- * 处理两种来源:
- * - 单个 .zip 文件(用 jszip 解压解析)
- * - 多个 File(folder upload,用 webkitRelativePath)
- *
- * 对每个 RequiredFile,以 basename 在最浅深度的位置查找。
+ * 解析上传的 .zip 或文件夹，返回文件清单、manifest 摘要与体积配额校验结果。
  */
 async function analyzeUpload(files: File[]): Promise<FileAnalysis> {
-  type Entry = { path: string; getText: () => Promise<string> };
+  type Entry = { path: string; size: number; getText: () => Promise<string> };
   const entries: Entry[] = [];
+  const limitErrors: string[] = [];
 
   const single = files.length === 1 ? files[0] : undefined;
   if (single && single.name.toLowerCase().endsWith('.zip')) {
+    if (single.size > MAX_ZIP_TOTAL_BYTES) {
+      limitErrors.push(
+        `压缩包大小（${formatBytes(single.size)}）超过整包上限 ${formatBytes(MAX_ZIP_TOTAL_BYTES)}`,
+      );
+    }
+    // 超大压缩包（> 20 MiB）直接阻断内存解压，避免浏览器卡顿
+    if (single.size > MAX_ZIP_TOTAL_BYTES * 4) {
+      return {
+        checklist: Object.fromEntries(SCRIPT_REQUIRED_FILES.map((r) => [r.filename, 'missing'])),
+        manifestSummary: null,
+        yamlError: null,
+        extraPyCount: 0,
+        entryCount: 0,
+        totalBytes: single.size,
+        limitErrors,
+      };
+    }
     const buf = await single.arrayBuffer();
     const zip = await JSZip.loadAsync(buf);
     for (const [name, entry] of Object.entries(zip.files)) {
       if (entry.dir) continue;
+      const entrySize = await readZipEntrySize(entry);
       entries.push({
         path: name,
+        size: entrySize,
         getText: () => entry.async('text'),
       });
     }
   } else {
     for (const f of files) {
       const path =
-        (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+        'webkitRelativePath' in f && typeof f.webkitRelativePath === 'string' && f.webkitRelativePath
+          ? f.webkitRelativePath
+          : f.name;
       entries.push({
         path,
+        size: f.size,
         getText: () => f.text(),
       });
     }
   }
 
+  const entryCount = entries.length;
+  const totalBytes = entries.reduce((sum, item) => sum + item.size, 0);
+
+  if (entryCount > MAX_ZIP_ENTRIES) {
+    limitErrors.push(`文件条目数（${entryCount} 个）超过上限 ${MAX_ZIP_ENTRIES} 个`);
+  }
+  if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
+    limitErrors.push(
+      `脚本包总大小（${formatBytes(totalBytes)}）超过整包上限 ${formatBytes(MAX_ZIP_TOTAL_BYTES)}`,
+    );
+  }
+  for (const item of entries) {
+    if (item.size > MAX_FILE_BYTES) {
+      limitErrors.push(
+        `单文件 ${item.path}（${formatBytes(item.size)}）超过单文件上限 ${formatBytes(MAX_FILE_BYTES)}`,
+      );
+    }
+  }
   // 找 basename 在最浅深度的 entry
   function findShallowest(basename: string): Entry | null {
     let best: Entry | null = null;
@@ -177,7 +223,15 @@ async function analyzeUpload(files: File[]): Promise<FileAnalysis> {
     return last.toLowerCase().endsWith('.py') && last !== 'main.py';
   }).length;
 
-  return { checklist, manifestSummary, yamlError, extraPyCount };
+  return {
+    checklist,
+    manifestSummary,
+    yamlError,
+    extraPyCount,
+    entryCount,
+    totalBytes,
+    limitErrors,
+  };
 }
 
 interface UploadScriptDialogProps {
@@ -482,8 +536,8 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
         !busy &&
         !analyzing &&
         missingRequired.length === 0 &&
+        (!analysis || analysis.limitErrors.length === 0) &&
         !analyzeError;
-
   return (
     <>
     <Dialog open={open} onOpenChange={handleClose}>
@@ -596,7 +650,7 @@ export function UploadScriptDialog({ open, onOpenChange, importUrl }: UploadScri
                     {isDragActive ? '松开以选择' : '拖一个文件夹或 .zip 文件到这里'}
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    或使用下方按钮选择
+                    单文件 ≤ {formatBytes(MAX_FILE_BYTES)}，整包 ≤ {formatBytes(MAX_ZIP_TOTAL_BYTES)}，最多 {MAX_ZIP_ENTRIES} 个文件
                   </p>
                 </div>
                 <div className="flex gap-2">
@@ -919,8 +973,7 @@ function FileChecklist({
 
   if (!analysis) return null;
 
-  const { checklist, manifestSummary, yamlError, extraPyCount } = analysis;
-
+  const { checklist, manifestSummary, yamlError, extraPyCount, limitErrors } = analysis;
   return (
     <div className="mb-4 space-y-3 rounded-md border border-border bg-card/50 p-3">
       {/* 清单 */}
@@ -1027,6 +1080,20 @@ function FileChecklist({
             {missingRequired.map((f) => (
               <li key={f.filename} className="text-muted-foreground">
                 <code className="font-mono text-foreground">{f.filename}</code> · {f.hint}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {/* 体积与条目上限告警 */}
+      {limitErrors.length > 0 ? (
+        <div role="alert" className="rounded-md border border-danger/30 bg-danger/10 px-2.5 py-2 text-xs">
+          <p className="font-semibold text-danger">脚本包超出体积或数量限制：</p>
+          <ul className="mt-1 space-y-0.5">
+            {limitErrors.map((msg) => (
+              <li key={msg} className="text-muted-foreground">
+                {msg}
               </li>
             ))}
           </ul>

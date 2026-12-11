@@ -15,8 +15,9 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from loguru import logger
 
@@ -25,7 +26,6 @@ from app.plugins.manifest import compute_hash, parse_manifest
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
-
 
 class ScanError(TypedDict):
     """扫描中单个目录的失败信息。"""
@@ -46,20 +46,24 @@ class ScanResult(TypedDict):
 _MANIFEST_FILENAME = "manifest.yaml"
 
 
-def scan_scripts_dir(scripts_dir: Path, db: Session) -> ScanResult:
-    """全量扫描 ``scripts_dir`` 子目录,差异同步到 DB。
+def scan_scripts_dir(
+    scripts_dir: Path,
+    db: Session,
+    *,
+    upsert_fn: Callable[..., tuple[Any, bool, bool]],
+    mark_removed_fn: Callable[..., list[str]],
+) -> ScanResult:
+    """全量扫描 ``scripts_dir`` 子目录，将差异同步到数据库。
 
-    与 ``script_service`` 通过 ``upsert_script`` / ``mark_removed`` 协作,
-    本模块只负责"发现 + diff",不直接 commit。调用方(service.scan_all)
-    负责事务边界。
+    通过回调参数 ``upsert_fn`` 与 ``mark_removed_fn`` 接收持久化操作，
+    保持 ``plugins`` 层单向无环（不反向导入 ``app.services``）。
 
-    :param scripts_dir: 脚本根目录(通常 ``settings.scripts_dir``)
-    :param db: SQLAlchemy session
+    :param scripts_dir: 脚本根目录（通常为 ``settings.scripts_dir``）
+    :param db: SQLAlchemy Session
+    :param upsert_fn: 新增或更新脚本记录的回调函数
+    :param mark_removed_fn: 标记缺失脚本禁用的回调函数
     :returns: :class:`ScanResult`
     """
-    # 延迟 import 防循环(scanner ↔ script_service)
-    from app.services import script_service
-
     result: ScanResult = {
         "added": [],
         "updated": [],
@@ -102,7 +106,7 @@ def scan_scripts_dir(scripts_dir: Path, db: Session) -> ScanResult:
                     details={"slug": manifest.slug, "dir": child.name},
                 )
 
-            _script, was_new, was_changed = script_service.upsert_script(
+            _script, was_new, was_changed = upsert_fn(
                 db,
                 manifest=manifest,
                 manifest_path=str(manifest_path.resolve()),
@@ -132,7 +136,7 @@ def scan_scripts_dir(scripts_dir: Path, db: Session) -> ScanResult:
             )
 
     # —— 标记磁盘已不存在的脚本 ——
-    removed_slugs = script_service.mark_removed(db, present_slugs=found_slugs)
+    removed_slugs = mark_removed_fn(db, present_slugs=found_slugs)
     result["removed"].extend(removed_slugs)
 
     logger.info(

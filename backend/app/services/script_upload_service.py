@@ -25,20 +25,21 @@ Bundle 分发设计稿:``进度/变更/2026-05-25-通知UI增强+脚本同步Pul
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import mimetypes
 import os
 import shutil
-import asyncio
 import tempfile
 import threading
 import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
 from functools import wraps
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, ParamSpec, TypeVar
-from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
 from loguru import logger
 
@@ -77,12 +78,14 @@ def serialized_mutation(function: Callable[_P, _R]) -> Callable[_P, _R]:
 # ============================================================
 # 常量(可调阈值集中在此)
 # ============================================================
-#: 单 zip 总大小硬上限(1 MiB)
-MAX_ZIP_TOTAL_BYTES: int = 1 * 1024 * 1024
+#: 单 zip 总大小硬上限（5 MiB，与前端、货架、Agent 四端对齐）
+MAX_ZIP_TOTAL_BYTES: int = 5 * 1024 * 1024
 
-#: 单文件硬上限(256 KiB)
-MAX_FILE_BYTES: int = 256 * 1024
+#: 单文件硬上限（2 MiB，与前端、货架、Agent 四端对齐）
+MAX_FILE_BYTES: int = 2 * 1024 * 1024
 
+#: zip 包最大条目数上限（500，防御 zip bomb）
+MAX_ZIP_ENTRIES: int = 500
 #: dry-run 子进程超时(秒)— 设计稿 § 2.3 约定 30 秒
 DRY_RUN_TIMEOUT_SEC: int = 30
 
@@ -164,10 +167,9 @@ def validate_zip_safety(zip_path: Path) -> list[ZipInfo]:
     - 含 ``..`` 路径段 → 403 PermissionError
     - 绝对路径(``/`` 开头 / Windows ``C:\\`` 开头)→ 403
     - 软链接 / 设备文件(external_attr 高位)→ 403
-    - 单文件 > 256 KiB → 413 PayloadTooLarge
-    - 总未压缩大小 > 1 MiB → 413 PayloadTooLarge
-    - 文件总数 > 200(防 zip bomb 简化版)→ 413
-
+    - 单文件 > 2 MiB → 413 PayloadTooLarge
+    - 总未压缩大小 > 5 MiB → 413 PayloadTooLarge
+    - 文件总数 > 500(防 zip bomb)→ 413
     :raises PermissionError: 路径攻击
     :raises PayloadTooLarge: 大小超限
     :raises ValidationError: zip 自身坏
@@ -182,10 +184,10 @@ def validate_zip_safety(zip_path: Path) -> list[ZipInfo]:
             details={"path": str(zip_path)},
         ) from exc
 
-    if len(infos) > 200:
+    if len(infos) > MAX_ZIP_ENTRIES:
         raise PayloadTooLarge(
-            f"zip 包含 {len(infos)} 个条目,超过 200 上限",
-            details={"count": len(infos), "limit": 200},
+            f"zip 包含 {len(infos)} 个条目,超过 {MAX_ZIP_ENTRIES} 上限",
+            details={"count": len(infos), "limit": MAX_ZIP_ENTRIES},
         )
 
     total_uncompressed = 0
@@ -529,7 +531,7 @@ def list_files_in_script(scripts_root: Path, slug: str) -> list[FileListItem]:
             continue
 
         size = p.stat().st_size
-        mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
+        mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=UTC)
         editable = _is_editable(p, rel, size)
 
         items.append(
@@ -556,13 +558,13 @@ def _is_editable(path: Path, rel_path: str, size: int) -> bool:
 
     # MIME 嗅探(对没有后缀的兜底)
     guess, _ = mimetypes.guess_type(str(path))
-    if guess and not (
-        guess.startswith("text/")
-        or guess in {"application/json", "application/xml", "application/yaml"}
-    ):
-        return False
-
-    return True
+    return not (
+        guess
+        and not (
+            guess.startswith("text/")
+            or guess in {"application/json", "application/xml", "application/yaml"}
+        )
+    )
 
 
 # ============================================================
@@ -662,7 +664,7 @@ def read_file_text(scripts_root: Path, slug: str, rel_path: str) -> tuple[str, i
             details={"rel_path": rel_path},
         ) from exc
 
-    mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
+    mtime = datetime.fromtimestamp(target.stat().st_mtime, tz=UTC)
     return content, size, mtime
 
 
@@ -762,7 +764,7 @@ def write_file_text(
         backups_dir = (Path(scripts_root).resolve() / slug / BACKUPS_SUBDIR)
         backups_dir.mkdir(parents=True, exist_ok=True)
         # 文件名:foo.py → foo.py.2026-05-18T103030Z.bak(去掉 ":" 让 Windows 文件系统接受)
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+        ts = datetime.now(UTC).strftime("%Y-%m-%dT%H%M%SZ")
         filename = target.name
         backup_path = backups_dir / f"{filename}.{ts}.bak"
         try:
@@ -949,6 +951,11 @@ def compute_script_bundle(
 
             zf.write(path, arcname=rel.as_posix())
             file_count += 1
+            if file_count > MAX_ZIP_ENTRIES:
+                raise PayloadTooLarge(
+                    f"脚本 {slug!r} 文件数 {file_count} > 上限 {MAX_ZIP_ENTRIES}",
+                    details={"slug": slug, "count": file_count, "limit": MAX_ZIP_ENTRIES},
+                )
 
     if file_count == 0:
         raise ValidationError(

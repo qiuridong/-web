@@ -1,4 +1,4 @@
-r"""JMComic(18comic.vip)每日签到 — v1.9.0 Pure CDP 双引擎 + 登录稳态根治 + 持久化 Profile + 多出口防烧分。
+r"""JMComic(18comic.vip)每日签到 — v1.10.0 Pure CDP 双引擎 + 持久化会话 /user/ 签到根治 + 原生 AJAX 保底。
 
 ================================================================
 为什么是全真浏览器路线(2026-06-17/18 多轮真机验证后的方向)
@@ -38,6 +38,14 @@ v1.9.0(2026-12-04,基于 101 次生产日志实证的 A+B 全量升级):
           - proxy 支持逗号/换行分隔多备用出口;配了 proxy 默认不盲目回退高风控机房直连(fallback_direct=False);
           - 出口 0-clearance / 终态封锁熔断,杜绝 3 轮连点 12 次烧烂 IP;
           - 移除 Ubuntu 26.04 已废弃的 libasound2 硬列表项。
+v1.10.0(2026-12-11,根治 12-04~12-11 连续 8 天持久化会话命中首页后找不到 .login-bouns 故障):
+       ① 持久化会话复用路径修正:首页检测到 data-dailyid 或持久化 Cookie 后统一导航进入 /user/
+          个人中心(预渲染 #bouns-popup 与 .login-bouns 的标准签到页),仅当 /user/ 5xx 时才回退首页;
+       ② 签到弹窗三重加固:清理浮层时全程保护 #bouns-popup 避免写入 display:none !important,显示模态框前
+          清除残留内联隐藏属性;页面尚无 .login-bouns 时自动点击 [data-dailyid] 触发动态加载,若选择器仍缺失
+          则在真浏览器同源上下文中调用原生 jQuery.post/fetch('/ajax/user_daily_sign') 兜底;
+       ③ 可观测性与自洁:登录/签到阶段失败同样自动保存现场截图并按“最多 15 张、最长 14 天”滚动清理旧截图,
+          所有异常输出清晰的阶段(stage)与可执行处理建议(suggestion)。
 """
 from __future__ import annotations
 
@@ -144,52 +152,96 @@ _PROFILE_LOCK_FILES = (
 # ============================================================
 # 业务异常
 # ============================================================
+SCREENSHOT_MAX_COUNT = 15
+SCREENSHOT_MAX_AGE_SEC = 14 * 86400
+
+
 class JmError(Exception):
+    """JMComic 结构化业务异常基类，自动携带错误类名、阶段标识与可执行修复建议。"""
+
+    default_stage: str = "runtime_exception"
+    default_suggestion: str = "请结合运行详情中的错误日志与现场截图排查具体原因。"
+
     def __init__(self, message: str, **diag: Any) -> None:
         super().__init__(message)
         self.diag = diag
 
     def to_data(self) -> dict[str, Any]:
-        return {"error_class": self.__class__.__name__, **self.diag}
+        data: dict[str, Any] = {
+            "error_class": self.__class__.__name__,
+            "stage": self.diag.get("stage") or self.default_stage,
+            "suggestion": self.diag.get("suggestion") or self.default_suggestion,
+            **self.diag,
+        }
+        return data
 
 
 class JmAlreadySignedToday(JmError):
-    """已签到。平台语义 = success。"""
+    """今日已完成签到（平台语义视为成功）。"""
+
+    default_stage = "sign_in"
+    default_suggestion = "今日已完成签到，无需重复执行。"
 
 
 class JmCloudflareBlocked(JmError):
-    """被 CF 拦(导航出现 Just a moment 挑战页 / 拿不到 cf_clearance)。"""
+    """遭遇 Cloudflare Turnstile 挑战未通过或终态封锁页。"""
+
+    default_stage = "cf_bypass"
+    default_suggestion = (
+        "当前出口 IP 可能触发 Cloudflare 风控或信任分暂时耗尽；请避免短时间连续手动重试，"
+        "等待 24 小时自然恢复或检查/切换干净的代理出口。"
+    )
 
 
 class JmLoginFailed(JmError):
-    """账号/密码错误或登录后仍非登录态。explicit_cred_error=True 时无重试价值。"""
+    """账号/密码错误或登录后仍未建立登录态（explicit_cred_error=True 时不重试）。"""
+
+    default_stage = "login"
+    default_suggestion = "请在实例配置中核对 18comic.vip 用户名与密码是否正确，并查看现场截图确认登录弹窗提示。"
 
 
 class JmUserPageUnavailable(JmError):
-    """/user/ 页面 JM 服务端 5xx 不可用(空/错误页,与登录态/账密无关)。
-    触发保底:改用首页(/)完成签到(首页 DOM 同样含 data-dailyid + #bouns-popup + .login-bouns)。"""
+    """/user/ 个人中心返回服务端 5xx 错误页，触发首页保底签到。"""
+
+    default_stage = "user_page_5xx"
+    default_suggestion = "禁漫个人中心 /user/ 临时 5xx 故障，脚本会自动尝试首页保底签到，若仍失败建议稍后重试。"
 
 
 class JmLoginEndpointError(JmError):
-    """登录流程异常(模态框未出现 / 点击失败 / 登录请求超时未生效)。可重试。"""
+    """登录交互异常（登录模态框未就绪、点击失败或会话写入超时，允许重试）。"""
+
+    default_stage = "login"
+    default_suggestion = "站点首页加载较慢或网络抖动导致登录请求未及时落袋，建议检查代理延迟或等待自动重试。"
 
 
 class JmSignEndpointError(JmError):
-    """签到流程异常(弹窗/按钮未出现 / 点击后未检测到已签)。可重试。"""
+    """签到交互异常（签到弹窗/按钮未就绪或点击后未观测到已签标记，允许重试）。"""
+
+    default_stage = "click_sign"
+    default_suggestion = (
+        "签到弹窗交互未确认已签状态，可能是站点前端选择器调整或源站响应超时；请查看现场截图与日志诊断字段。"
+    )
 
 
 class JmNetworkError(JmError):
-    """浏览器导航/交互的底层异常。"""
+    """浏览器导航、网络层错误页或源站 5xx 异常。"""
+
+    default_stage = "network"
+    default_suggestion = "请检查执行节点及代理上游到 18comic.vip 的网络连通性与源站可用状态。"
 
 
 class JmProxyError(JmError):
-    """代理不可达 / 上游建链失败 / Chrome 代理错误页(出口级故障,可切备用出口)。"""
+    """本地或上游代理建链失败（出口级故障，自动切换备用代理出口）。"""
+
+    default_stage = "proxy_check"
+    default_suggestion = "请检查远程节点上的代理服务（如 jm-proxy / sing-box）运行状态及上游节点连通性。"
 
 
 class JmBrowserCrashed(JmError):
-    """Chrome 或 ChromeDriver 进程已断开/崩溃(绝不可伪装成 CF 拦截继续空转)。"""
+    """Chrome 或驱动进程意外断开/崩溃（常见于内存不足或系统限制）。"""
 
-
+    default_stage = "browser_crash"
+    default_suggestion = "浏览器进程意外退出，请检查远程节点可用内存（建议 ≥ 2GB）及 systemd MemoryMax/TasksMax 限制。"
 # ============================================================
 # 依赖自动安装(seleniumbase + xvfbwrapper + 系统库 + Chrome)
 # ============================================================
@@ -819,9 +871,9 @@ class _CdpDriverAdapter:
                     )
         if args:
             payload = json.dumps(list(args), ensure_ascii=False)
-            wrapped = f"((...arguments) => {{\n{script}\n}})(...{payload})"
+            wrapped = f"(function() {{\n{script}\n}}).apply(null, {payload})"
         else:
-            wrapped = f"(() => {{\n{script}\n}})()"
+            wrapped = f"(function() {{\n{script}\n}})()"
         return self._sb.evaluate(wrapped)
 
     def find_elements(self, _by: Any, selector: str) -> list[_CdpElement]:
@@ -846,7 +898,7 @@ class _CdpDriverAdapter:
     def quit(self) -> None:
         # 先发 browser.close() 让 Linux 下的 Chrome 把持久化 Profile Cookies 完整刷盘
         try:
-            import mycdp  # noqa: PLC0415
+            import mycdp
             drv = getattr(self._sb.driver, "cdp_base", self._sb.driver)
             self._sb.loop.run_until_complete(drv.connection.send(mycdp.browser.close()))
             time.sleep(0.5)
@@ -1230,7 +1282,7 @@ def _solve_cf_challenge(
 def _log_click_capability(logger) -> None:
     display = os.environ.get("DISPLAY") or "(未设置)"
     try:
-        import pyautogui  # noqa: F401, PLC0415
+        import pyautogui  # noqa: F401
         logger.info(
             f"点击能力自检 OK:DISPLAY={display},pyautogui 可用(可真实点击 Turnstile)"
         )
@@ -1249,7 +1301,7 @@ def _launch_cdp_driver(
     browser_timezone: str,
 ) -> _CdpDriverAdapter:
     """启动 SeleniumBase Pure CDP Mode (sb_cdp.Chrome) 并返回统一适配器。"""
-    from seleniumbase import sb_cdp  # noqa: PLC0415
+    from seleniumbase import sb_cdp
 
     cdp_kwargs: dict[str, Any] = {
         "headed": True,
@@ -1276,7 +1328,7 @@ def _launch_uc_driver(
     browser_timezone: str,
 ) -> Any:
     """启动传统 SeleniumBase UC Mode (Driver(uc=True)) 作为兜底引擎。"""
-    from seleniumbase import Driver  # noqa: PLC0415
+    from seleniumbase import Driver
 
     if browser_timezone:
         os.environ["TZ"] = browser_timezone
@@ -1382,17 +1434,45 @@ def _quit_browser(driver, vdisplay) -> None:
         pass
 
 
-def _try_save_error_screenshot(driver, context, logger) -> None:
+def _cleanup_old_screenshots(data_dir: Path, logger) -> None:
+    """按保留上限（最多 15 张、最长 14 天）滚动清理旧故障截图，防止长期占满节点磁盘。"""
+    try:
+        files = sorted(
+            [*data_dir.glob("cf_error_*.png"), *data_dir.glob("cf_error_*.jpg"), *data_dir.glob("sign_error_*.png")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    now_ts = time.time()
+    removed = 0
+    for idx, fpath in enumerate(files):
+        try:
+            if idx >= SCREENSHOT_MAX_COUNT or (now_ts - fpath.stat().st_mtime) > SCREENSHOT_MAX_AGE_SEC:
+                fpath.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    if removed:
+        logger.info(f"已自动清理 {removed} 张超期或超量历史故障截图")
+
+
+def _try_save_error_screenshot(driver, context, logger, *, prefix: str = "cf_error") -> str | None:
+    """保存浏览器现场故障截图到实例 data_dir 并触发旧截图滚动清理，返回截图文件名。"""
     try:
         data_dir = getattr(context, "data_dir", "") or ""
         if data_dir and driver is not None:
-            ts = int(time.time())
-            path = Path(data_dir) / f"cf_error_{ts}.png"
+            target_dir = Path(data_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            filename = f"{prefix}_{int(time.time())}.png"
+            path = target_dir / filename
             driver.save_screenshot(str(path))
             logger.info(f"失败截图已存: {path}")
+            _cleanup_old_screenshots(target_dir, logger)
+            return filename
     except Exception as exc:
         logger.warning(f"保存失败截图未能完成: {exc}")
-
+    return None
 
 def _is_cf_challenge_page(html: str, title: str = "") -> bool:
     """判断是否停在 CF 挑战/拦截页(而非真实业务页)。
@@ -1516,13 +1596,20 @@ def _genuine_click(driver, selector: str, label: str, logger) -> bool:
 
 
 def _js_show_modal(driver, selector: str, logger) -> None:
+    """解除目标模态框可能残留的内联隐藏属性并调用 Bootstrap modal('show') 打开弹窗。"""
     try:
         driver.execute_script(
-            "if(window.jQuery){jQuery(arguments[0]).modal('show');}", selector
+            "var el=document.querySelector(arguments[0]);"
+            "if(el){"
+            "  el.style.removeProperty('display');"
+            "  el.style.removeProperty('visibility');"
+            "  el.style.removeProperty('pointer-events');"
+            "}"
+            "if(window.jQuery){jQuery(arguments[0]).modal('show');}",
+            selector,
         )
     except Exception as exc:
         logger.warning(f"显示模态框 {selector} 异常(继续): {exc}")
-
 
 _JS_DISMISS_OVERLAYS = (
     "var preserve=arguments[0];"
@@ -1615,38 +1702,55 @@ def _detect_credential_error_text(html: str, driver=None) -> str | None:
 
 
 def _try_reuse_existing_session(driver, logger) -> str | None:
-    """持久化 Profile 复用检查(v1.9.0):若已处于 180 天登录态,返回 daily_id 免登录直奔签到。"""
+    """持久化 Profile 复用检查(v1.10.0):确认 180 天登录态有效并导航至 /user/ 标准签到页。
+
+    根因修复(2026-12-04 ~ 12-11 连续 8 天故障):
+    v1.9.0 在首页(/)匹配到顶部导航的 ``data-dailyid`` 后直接停在首页返回，但首页初始 DOM 并未预渲染
+    ``#bouns-popup`` 内的 ``.login-bouns`` 签到提交按钮（该按钮在 ``/user/`` 个人中心页预渲染，或在首页需
+    点击 ``[data-dailyid]`` 入口动态加载）。因此命中首页登录特征或持久化记住态 Cookie 时，统一进入 ``/user/``
+    核实有效会话并就位标准签到页；仅当 ``/user/`` 源站 5xx 且首页已确认存在 ``data-dailyid`` 时回退首页保底。
+    """
     try:
         html = driver.page_source or ""
     except Exception:
         html = ""
     m = re.search(r'data-dailyid=["\'](\d+)["\']', html)
-    if m:
-        logger.info(f"✓ 持久化会话命中:首页已处于登录态(data-dailyid={m.group(1)}),跳过账密登录!")
-        return m.group(1)
+    home_daily_id = m.group(1) if m else None
 
     auth_cookies = _snapshot_auth_cookies(driver)
     has_remember = any(k in auth_cookies for k in _AUTH_COOKIE_NAMES)
-    if not has_remember:
+    if home_daily_id is None and not has_remember:
         return None
 
-    logger.info(
-        f"检测到持久化登录 Cookie({[k for k in _AUTH_COOKIE_NAMES if k in auth_cookies]}),"
-        "试探 /user/ 确认会话是否仍有效..."
-    )
+    if home_daily_id is not None:
+        logger.info(
+            f"检测到首页持久化登录态(data-dailyid={home_daily_id}),导航 /user/ 进入标准签到页并核实会话..."
+        )
+    else:
+        logger.info(
+            f"检测到持久化登录 Cookie({[k for k in _AUTH_COOKIE_NAMES if k in auth_cookies]}),"
+            "试探 /user/ 确认会话是否仍有效..."
+        )
+
     try:
         daily_id = _goto_user_and_get_daily_id(driver, logger, recheck_on_missing=False)
         logger.info(f"✓ 持久化会话有效(/user/ data-dailyid={daily_id}),跳过账密登录!")
         return daily_id
     except JmUserPageUnavailable:
+        if home_daily_id is not None:
+            logger.warning(
+                f"/user/ 临时 5xx 不可用,回退至已确认登录态的首页(data-dailyid={home_daily_id})执行保底签到..."
+            )
+            _safe_navigate(driver, HOME_URL, logger, use_reconnect=False, reconnect_time=3)
+            time.sleep(2.0)
+            return home_daily_id
         logger.info("持久化会话试探时 /user/ 5xx,交由正常登录/保底流程处理")
         return None
     except JmLoginFailed:
-        logger.info("持久化登录 Cookie 已失效,回到首页执行正常账密登录...")
+        logger.info("持久化登录会话已过期失效,回到首页执行正常账密登录...")
         _safe_navigate(driver, HOME_URL, logger, use_reconnect=False, reconnect_time=3)
         time.sleep(2.0)
         return None
-
 
 _JS_LOGIN_DIAG = (
     "var a=[];"
@@ -1950,9 +2054,116 @@ def _read_sign_button_state(driver, logger) -> tuple[bool, str]:
         return False, ""
 
 
+def _read_dailyid_entry_state(driver, daily_id: str, logger) -> tuple[bool, bool, str]:
+    """检查页面上的 ``[data-dailyid]`` 签到入口元素是否存在、是否已直接呈现“已簽到”文案。
+
+    返回 ``(present, already_signed, text)``。
+    """
+    selector = f'[data-dailyid="{daily_id}"]' if daily_id else "[data-dailyid]"
+    try:
+        info = driver.execute_script(
+            "var el=document.querySelector(arguments[0])||document.querySelector('[data-dailyid]');"
+            "if(!el) return null;"
+            "var txt=((el.innerText||el.textContent||'')+' '+(el.getAttribute('title')||'')).trim();"
+            "var cls=el.className||'';"
+            "var dis=!!el.disabled||cls.indexOf('disabled')>=0;"
+            "return {text:txt.slice(0,120), disabled:dis};",
+            selector,
+        )
+        if not isinstance(info, dict):
+            return False, False, ""
+        text = str(info.get("text") or "").strip()
+        already = any(k in text for k in ("已簽", "已签", "已經簽", "已经签", "簽到完畢", "签到完毕"))
+        if already:
+            logger.info(f"[data-dailyid] 入口已显示已签状态: text={text!r}")
+        return True, already, text
+    except Exception:
+        return False, False, ""
+
+
+def _trigger_dailyid_entry_if_needed(driver, daily_id: str, logger) -> bool:
+    """当页面尚未渲染 ``.login-bouns`` 时（如首页保底场景），点击 ``[data-dailyid]`` 动态加载签到弹窗。"""
+    if _wait_present(driver, SEL_SIGN_BTN, 1, logger):
+        return True
+    selectors = [f'[data-dailyid="{daily_id}"]', "[data-dailyid]"] if daily_id else ["[data-dailyid]"]
+    for sel in selectors:
+        try:
+            clicked = driver.execute_script(
+                "var el=document.querySelector(arguments[0]);"
+                "if(!el) return false;"
+                "el.click();"
+                "return true;",
+                sel,
+            )
+            if clicked:
+                logger.info(f"已点击签到入口 {sel} 触发动态加载签到弹窗,等待 {SEL_SIGN_BTN} 渲染...")
+                if _wait_present(driver, SEL_SIGN_BTN, 5, logger):
+                    return True
+                break
+        except Exception as exc:
+            logger.debug(f"点击签到入口 {sel} 异常: {exc}")
+    return _wait_present(driver, SEL_SIGN_BTN, 1, logger)
+
+
+def _native_browser_post_sign_fallback(driver, daily_id: str, logger) -> dict[str, Any] | None:
+    """真浏览器同源原生 AJAX 签到兜底（当站点改版或首页弹窗未渲染 ``.login-bouns`` 按钮时触发）。
+
+    在已过 CF 且已登录的当前浏览器页面内直接调用站点自身的 ``jQuery.ajax`` / 同源 ``XMLHttpRequest``
+    提交 ``POST /ajax/user_daily_sign``，与 ``.login-bouns`` 的原生点击事件等价。
+    """
+    logger.warning(
+        f"页面未找到可点击的 {SEL_SIGN_BTN} 按钮,启动真浏览器同源原生 XHR POST /ajax/user_daily_sign 兜底..."
+    )
+    js = (
+        "var did=arguments[0]||'';"
+        "try{"
+        "  var xhr=new XMLHttpRequest();"
+        "  xhr.open('POST','/ajax/user_daily_sign',false);"
+        "  xhr.setRequestHeader('Content-Type','application/x-www-form-urlencoded; charset=UTF-8');"
+        "  xhr.setRequestHeader('X-Requested-With','XMLHttpRequest');"
+        "  xhr.send(did ? ('daily_id='+encodeURIComponent(did)) : '');"
+        "  return {ok:true, status:xhr.status, body:(xhr.responseText||'').slice(0,500)};"
+        "}catch(e){"
+        "  return {ok:false, error:String(e)};"
+        "}"
+    )
+    try:
+        res = driver.execute_script(js, str(daily_id or ""))
+    except Exception as exc:
+        logger.warning(f"真浏览器原生 XHR 签到兜底调用异常: {exc}")
+        return None
+    if not isinstance(res, dict) or not res.get("ok"):
+        logger.warning(f"真浏览器原生 XHR 签到兜底未成功: {res}")
+        return None
+    status_code = int(res.get("status") or 0)
+    body = str(res.get("body") or "").strip()
+    logger.info(f"原生 XHR POST /ajax/user_daily_sign 返回 HTTP {status_code} body={body[:180]!r}")
+    if status_code != 200 or not body:
+        return None
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict):
+        if "error" in parsed:
+            err_val = str(parsed.get("error") or "今日已签到")
+            return {"category": "already_signed_today", "detail": err_val, "via_fallback": "native_xhr"}
+        msg_val = str(parsed.get("msg") or "").strip()
+        if msg_val:
+            return {"category": "signed_now", "detail": msg_val, "via_fallback": "native_xhr"}
+    return {"triggered": True, "status": status_code, "body_preview": body[:180]}
+
+
 def _genuine_sign(driver, daily_id: str, logger, recheck_url: str = USER_URL) -> dict[str, Any]:
-    logger.info("显示签到弹窗 #bouns-popup ...")
-    _dismiss_overlays(driver, logger)
+    logger.info("准备打开签到弹窗 #bouns-popup ...")
+    # 全程保护 #bouns-popup，避免先传 preserve=None 把签到弹窗自身刷上 display:none !important
+    _dismiss_overlays(driver, logger, preserve_selector=SEL_SIGN_POPUP)
+
+    _entry_present, entry_already, entry_text = _read_dailyid_entry_state(driver, daily_id, logger)
+    if entry_already:
+        return {"category": "already_signed_today", "detail": entry_text or "签到入口已显示今日已签"}
+
+    _trigger_dailyid_entry_if_needed(driver, daily_id, logger)
     _js_show_modal(driver, SEL_SIGN_POPUP, logger)
     time.sleep(2.0)
     _dismiss_overlays(driver, logger, preserve_selector=SEL_SIGN_POPUP)
@@ -1962,8 +2173,19 @@ def _genuine_sign(driver, daily_id: str, logger, recheck_url: str = USER_URL) ->
         return {"category": "already_signed_today", "detail": text or "按钮已禁用/已签到"}
 
     logger.info("真实点击签到按钮 .login-bouns(触发页面原生 $.post('/ajax/user_daily_sign'))...")
-    if not _genuine_click(driver, SEL_SIGN_BTN, "签到按钮", logger):
-        raise JmSignEndpointError("点击签到按钮失败", stage="click_sign")
+    clicked_ok = _genuine_click(driver, SEL_SIGN_BTN, "签到按钮", logger)
+    if not clicked_ok:
+        fallback_res = _native_browser_post_sign_fallback(driver, daily_id, logger)
+        if isinstance(fallback_res, dict) and fallback_res.get("category") in ("already_signed_today", "signed_now"):
+            logger.info(f"✓ 真浏览器同源原生 XHR 兜底签到完成: {fallback_res}")
+            return fallback_res
+        if not fallback_res:
+            raise JmSignEndpointError(
+                "点击签到按钮(.login-bouns)失败且同源原生签到请求未获有效响应",
+                stage="click_sign",
+                daily_id=daily_id,
+                current_url=getattr(driver, "current_url", ""),
+            )
     time.sleep(4.0)
 
     logger.info(f"同标签页重载确认签到结果({recheck_url})...")
@@ -1988,16 +2210,21 @@ def _genuine_sign(driver, daily_id: str, logger, recheck_url: str = USER_URL) ->
         logger.info("✓ 签到成功(签到后按钮已变已签状态)")
         return {"category": "signed_now", "detail": text2 or "签到后按钮已禁用"}
 
+    _, entry_already2, entry_text2 = _read_dailyid_entry_state(driver, daily_id, logger)
+    if entry_already2:
+        logger.info("✓ 签到成功(重载后签到入口已变已签状态)")
+        return {"category": "signed_now", "detail": entry_text2 or "签到入口已显示已签"}
+
     for marker in ("今日已簽到", "已簽到", "今日已签到", "已签到", "已經簽到"):
         if marker in html:
             logger.info(f"✓ 兜底:页面含 '{marker}' = 已签")
             return {"category": "signed_now", "detail": marker}
 
     raise JmSignEndpointError(
-        "点击签到后未检测到已签状态(可能点击未触发或被拦)",
-        stage="post_sign_check", btn_text=text2,
+        "点击签到后未检测到已签状态(可能点击未触发或被服务端静默拒绝)",
+        stage="post_sign_check",
+        btn_text=text2,
     )
-
 
 # ============================================================
 # 平台基础:分块 sleep
@@ -2125,6 +2352,10 @@ def _attempt_via_outlet(config: dict, context: Any, logger, proxy: str | None) -
     except JmError as exc:
         if cf_passed:
             exc.diag.setdefault("cf_passed", True)
+            if driver is not None and "screenshot" not in exc.diag:
+                shot = _try_save_error_screenshot(driver, context, logger, prefix="sign_error")
+                if shot:
+                    exc.diag["screenshot"] = shot
         raise
     finally:
         _quit_browser(driver, vdisplay)
@@ -2166,7 +2397,14 @@ def _attempt_once(
             return _attempt_via_outlet(config, context, logger, outlet)
         except JmLoginFailed:
             raise
-        except (JmProxyError, JmCloudflareBlocked, JmLoginEndpointError, JmNetworkError, JmBrowserCrashed) as exc:
+        except (
+            JmProxyError,
+            JmCloudflareBlocked,
+            JmLoginEndpointError,
+            JmSignEndpointError,
+            JmNetworkError,
+            JmBrowserCrashed,
+        ) as exc:
             last_exc = exc
             logger.error(f"出口【{tag}】失败({type(exc).__name__}): {exc}")
             # 防烧分熔断:某出口整轮 0 clearance 或遭遇 CF 终态封锁,记入熔断集避免后续重复狂点
@@ -2202,11 +2440,20 @@ def run(config: dict, context: Any) -> RunResult:
 
     if not username or not password:
         logger.error("username 或 password 字段为空")
-        return RunResult(success=False, message="请填写 JM 用户名 + 密码(全真浏览器账密登录)")
+        suggestion = "请进入实例配置填写 18comic.vip 用户名与密码。"
+        return RunResult(
+            success=False,
+            message=f"[配置检查] 请填写 JM 用户名 + 密码(全真浏览器账密登录) —— {suggestion}",
+            data={
+                "stage": "config_check",
+                "error_class": "MissingCredentialsError",
+                "suggestion": suggestion,
+            },
+        )
 
     trigger_type = str(getattr(context, "trigger_type", "scheduled") or "scheduled")
-    if trigger_type == "manual" and delay > 0:
-        logger.info(f"trigger_type=manual(用户立即触发)→ 跳过 random_delay({delay}s)立即开始")
+    if trigger_type in ("manual", "test") and delay > 0:
+        logger.info(f"trigger_type={trigger_type}(即时触发)→ 跳过 random_delay({delay}s)立即开始")
         delay = 0
     instance_timeout = int(getattr(context, "timeout_sec", 0) or 0)
     proxies = _parse_proxy_list(config.get("proxy"))
@@ -2236,11 +2483,20 @@ def run(config: dict, context: Any) -> RunResult:
         _ensure_dependencies(logger, need_chromedriver=(engine != "cdp"))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         logger.error(f"依赖安装失败(命令执行失败): {exc}")
-        return RunResult(success=False, message=f"依赖安装失败(某条安装命令执行失败,详见日志): {exc}")
+        suggestion = "请确认执行节点为具备 root/sudo 权限的 Linux 主机，且系统软件源与 Google Chrome 下载源网络可达。"
+        return RunResult(
+            success=False,
+            message=f"[依赖安装] 依赖安装失败(某条安装命令执行失败,详见日志): {exc} —— {suggestion}",
+            data={"stage": "dependency_install", "error_class": type(exc).__name__, "suggestion": suggestion},
+        )
     except RuntimeError as exc:
         logger.error(f"依赖安装失败: {exc}")
-        return RunResult(success=False, message=f"依赖安装失败: {exc}")
-
+        suggestion = "请确认实例已绑定到远程 Linux 宿主机节点（不可在主面板轻量 Docker 容器中直接运行）。"
+        return RunResult(
+            success=False,
+            message=f"[依赖安装] 依赖安装失败: {exc} —— {suggestion}",
+            data={"stage": "dependency_install", "error_class": "RuntimeError", "suggestion": suggestion},
+        )
     burned_outlets: set[str] = set()
     last_exc: Exception | None = None
     for attempt in range(1, max_retries + 1):
@@ -2282,14 +2538,20 @@ def run(config: dict, context: Any) -> RunResult:
         last_diag = last_exc.to_data()
     elif last_exc is not None:
         last_diag = {"error_class": type(last_exc).__name__}
+    suggestion = last_diag.get("suggestion") or "请查看运行详情中的错误日志(stderr)与现场截图定位具体原因。"
+    stage_code = last_diag.get("stage") or "sign_in"
     return RunResult(
         success=False,
-        message=f"已达到最大重试次数 {max_retries},最后错误: {last_exc}",
+        message=f"[{stage_code}] 已达到最大重试次数 {max_retries},最后错误: {last_exc} —— {suggestion}",
         data={
-            "category": "exhausted_retries", "max_retries": max_retries,
+            "category": "exhausted_retries",
+            "stage": stage_code,
+            "suggestion": suggestion,
+            "max_retries": max_retries,
             "retry_interval_sec": retry_interval,
             "burned_outlets": sorted(burned_outlets),
-            "last_error_repr": repr(last_exc) if last_exc else None, **last_diag,
+            "last_error_repr": repr(last_exc) if last_exc else None,
+            **last_diag,
         },
     )
 

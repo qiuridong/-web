@@ -24,8 +24,9 @@ MVP-2 Bundle 分发:`进度/变更/2026-05-25-通知UI增强+脚本同步Pull方
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Query, Response, status
@@ -80,7 +81,7 @@ POLL_TICK_SEC = 1.0
 # 辅助
 # ============================================================
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _parse_pending_actions(raw: str | None) -> PendingActions:
@@ -234,11 +235,8 @@ def _build_task_payload(db: Session, run: Run) -> AgentTaskPayload | None:
     # 解密 config — 主面板单点负责加解密,下发明文给 agent
     cipher = get_cipher()
     try:
-        if instance.config_blob:
-            config = cipher.decrypt_dict(instance.config_blob)
-        else:
-            config = {}
-    except Exception as exc:  # noqa: BLE001
+        config = cipher.decrypt_dict(instance.config_blob) if instance.config_blob else {}
+    except Exception as exc:
         logger.error(
             "agent.poll: 解密 config 失败 instance={} err={}",
             instance.id,
@@ -387,7 +385,7 @@ async def agent_stdout(
     for line in payload.lines:
         try:
             broker.publish(run_id, payload.stream, line)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.debug("agent.stdout: broker publish 失败 {}", exc)
 
     # 2) Append 到 DB(限制 256 KiB 上限)
@@ -479,20 +477,14 @@ async def agent_result(
     elif run.started_at is not None:
         started = run.started_at
         if started.tzinfo is None:
-            started = started.replace(tzinfo=timezone.utc)
+            started = started.replace(tzinfo=UTC)
         run.duration_ms = max(0, int((finished_at - started).total_seconds() * 1000))
 
-    # 写 result_data
+    # 写入 result_data（统一走体积上限安全包装，保证落库恒为合法 JSON）
     if payload.data:
-        try:
-            run.result_data_json = json.dumps(
-                payload.data, ensure_ascii=False, separators=(",", ":")
-            )
-        except (TypeError, ValueError):
-            run.result_data_json = json.dumps(
-                {"_unserializable": True}, ensure_ascii=False
-            )
+        from app.scheduler.executor import _safe_dump_json
 
+        run.result_data_json = _safe_dump_json(payload.data)
     db.flush()
 
     # 同步 instance 冗余字段
@@ -535,13 +527,11 @@ async def agent_result(
                 "result_message": run.result_message,
             },
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.debug("agent.result: publish_status 失败 {}", exc)
     finally:
-        try:
+        with contextlib.suppress(Exception):
             broker.close(run_id)
-        except Exception:  # noqa: BLE001
-            pass
 
     will_retry = _schedule_remote_retry(db, run, instance)
     will_retry = will_retry or run.retry_at is not None
@@ -549,23 +539,35 @@ async def agent_result(
     # 触发通知(safe wrapped — 不影响 agent 路径)
     if not will_retry:
         try:
-            from app.scheduler.executor import _dispatch_notification  # noqa: PLC0415
+            from app.scheduler.executor import _dispatch_notification
 
             await _dispatch_notification(run_id, run.status)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 "agent.result: dispatch_notification 失败 run={} {}",
                 run_id,
                 exc,
             )
 
-    logger.info(
-        "agent.result: node {!r} run {} → {} ({})",
-        node.slug,
-        run_id,
-        run.status,
-        run.result_message,
-    )
+    if run.status in ("failure", "error", "timeout"):
+        logger.error(
+            "远程任务执行失败 run_id={} instance_id={} script_slug={} host={} status={} exit_code={} result_message={}",
+            run.id,
+            run.instance_id,
+            run.script_slug,
+            run.host,
+            run.status,
+            run.exit_code,
+            run.result_message,
+        )
+    else:
+        logger.info(
+            "agent.result: node {!r} run {} → {} ({})",
+            node.slug,
+            run_id,
+            run.status,
+            run.result_message,
+        )
 
 
 # ============================================================
@@ -624,7 +626,7 @@ async def agent_heartbeat(
                 sample_at=row.ts if row is not None else None,
                 error=None if row is not None else "empty_sample",
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             node_service.update_metric_receipt(heartbeat_node, observed=False, error="storage_error")
             logger.warning(
                 "节点 {} 指标落库失败(心跳继续): {}", node.id, type(exc).__name__

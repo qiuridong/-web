@@ -1,8 +1,8 @@
-"""HTTP 中间件 — 鉴权、CSRF、错误处理、请求日志。
+"""HTTP 中间件 — 请求体体积限制、CSRF 防护、统一异常处理与请求审计日志。
 
-详见 `进度/设计/后端架构.md` § 5.3-5.4 + § 8.1-8.2。
+鉴权通过 FastAPI 依赖注入（``app.deps.CurrentUser`` / ``AgentNode``）完成。
 
-挂载顺序敏感(从外到内):
+挂载顺序（从外到内）：
   RequestLogMiddleware → ErrorHandler(register_exception_handlers) →
-  CSRFMiddleware → AuthMiddleware
+  CSRFMiddleware → BodyLimitMiddleware
 """

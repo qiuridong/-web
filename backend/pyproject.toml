@@ -84,6 +84,9 @@ select = [
 ]
 ignore = [
     "E501",              # line-too-long (formatter 已处理)
+    "RUF001",            # 允许字符串中使用标准简体中文全角标点
+    "RUF002",            # 允许 docstring 中使用标准简体中文全角标点
+    "RUF003",            # 允许注释中使用标准简体中文全角标点
 ]
 
 [tool.ruff.format]

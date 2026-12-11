@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -203,7 +203,7 @@ def script_run_stats(
     today = (now or _utcnow()).astimezone(user_tz).date()
     first_day = today - timedelta(days=ACTIVITY_DAYS - 1)
     week_start = today - timedelta(days=6)
-    since = datetime(first_day.year, first_day.month, first_day.day, tzinfo=user_tz).astimezone(timezone.utc)
+    since = datetime(first_day.year, first_day.month, first_day.day, tzinfo=user_tz).astimezone(UTC)
     days = [first_day + timedelta(days=i) for i in range(ACTIVITY_DAYS)]
     buckets: dict[str, dict[date, list[int]]] = {slug: {d: [0, 0] for d in days} for slug in slugs}
     week: dict[str, list[int]] = {slug: [0, 0] for slug in slugs}  # [success, terminal]
@@ -365,7 +365,7 @@ def get_script_detail(db: Session, slug: str) -> dict[str, Any]:
 # Scan / Upsert / Mark removed
 # ============================================================
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _serialize_fields(manifest: Manifest) -> str:
@@ -486,7 +486,12 @@ def scan_all(db: Session, scripts_dir: Path) -> dict[str, Any]:
     """
     scripts_dir = Path(scripts_dir)
     logger.info("scan 开始 dir={}", scripts_dir)
-    result = scan_scripts_dir(scripts_dir, db)
+    result = scan_scripts_dir(
+        scripts_dir,
+        db,
+        upsert_fn=upsert_script,
+        mark_removed_fn=mark_removed,
+    )
     # ScanResult 已经是 TypedDict(纯 dict),直接返回
     return dict(result)
 
@@ -521,7 +526,7 @@ def enable_script(
         ).all():
             try:
                 scheduler.register(inst)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning(
                     "enable_script: scheduler.register 失败 instance={} err={}",
                     inst.id,
@@ -555,7 +560,7 @@ def disable_script(
         ).all():
             try:
                 scheduler.unregister(inst.id)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning(
                     "disable_script: scheduler.unregister 失败 instance={} err={}",
                     inst.id,

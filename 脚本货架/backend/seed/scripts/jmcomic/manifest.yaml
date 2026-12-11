@@ -1,7 +1,7 @@
 slug: jmcomic
 name: 禁漫天堂(JMComic)每日签到
 description: |
-  https://18comic.vip 每日签到 — **全程真浏览器(Pure CDP 双引擎 + 持久化会话 + 账密兜底)**(v1.9.0,sb_cdp 零 ChromeDriver 过 CF + 登录竞态根治 + Profile 复用 + 多出口防烧分)。
+  https://18comic.vip 每日签到 — **全程真浏览器(Pure CDP 双引擎 + 持久化会话 + 账密兜底)**(v1.10.0,sb_cdp 零 ChromeDriver 过 CF + 持久化会话 /user/ 签到根治 + 原生 AJAX 保底 + 多出口防烧分)。
 
   ## 工作原理(v1.6.1)
   1. Xvfb 虚拟屏 + Chrome UC 导航首页过 Cloudflare Turnstile(无头服务器靠 Xvfb;过 CF 用 uc_gui_click_captcha)
@@ -90,10 +90,15 @@ description: |
   - **持久化 Chrome Profile**：复用浏览器历史信誉与 180 天 `remember` 登录态（有效时直接跳过登录去签到），启动自动清锁与限缓存体积，退出前刷盘 SQLite Cookies。
   - **CF 边界与防烧分熔断**：挑战页体积守卫 `30KB → 80KB` 并补繁体/德语 title；转圈验证时额外静默 6s；`proxy` 支持逗号分隔多备用出口，默认不盲目回退高风控机房直连（`fallback_direct=false`），0-clearance / 封锁自动熔断保护 IP 信任分。
 
-version: 1.9.0
+  ## v1.10.0 持久化会话 /user/ 签到路径根治 + 弹窗动态触发与原生 XHR 保底
+  - **根治连续 8 天 `.login-bouns` 缺失故障**：首页检测到 `data-dailyid` 或持久化 Cookie 时，统一导航进入 `/user/` 个人中心（预渲染 `#bouns-popup` 与 `.login-bouns` 的标准签到页），仅当 `/user/` 5xx 时回退首页保底。
+  - **签到弹窗三重加固**：清理浮层全程保护 `#bouns-popup` 避免写入 `!important` 隐藏属性；无 `.login-bouns` 时自动点击 `[data-dailyid]` 触发动态加载，仍缺失则在真浏览器同源上下文中调用原生 XHR `POST /ajax/user_daily_sign` 保底。
+  - **全阶段现场截图与自动滚动清理**：登录/签到阶段异常同样保存 `sign_error_<ts>.png` 现场截图，并按“最多保留 15 张、最长 14 天”自动清理旧截图；异常统一携带 `stage` 与 `suggestion`。
+
+version: 1.10.0
 # ⚠️ author 有 64 字符上限(Manifest 模型校验),别把版本履历堆到这里 —— 超限会导致
 # 面板扫描时 manifest 校验失败、进而把脚本判为「磁盘缺失」并禁用。履历写 README/脚本头。
-author: "yunkelai (v1.9.0: Pure CDP+登录稳态+Profile+防烧分)"
+author: "yunkelai (v1.10.0: Pure CDP+持久化签到修复)"
 homepage: https://18comic.vip
 
 default_cron: "0 1 * * *"      # UTC 01:00 = 北京 09:00 + random_delay 0~3600s = 09:00-10:00 窗口

@@ -86,8 +86,8 @@ export function ScriptDevGuideSheet({ open, onOpenChange }: Props) {
               ]}
  />
             <Callout type="warn">
-              不允许:任何二进制文件(.pyc / .so / .exe / 大图等)、上传体积 &gt; 1 MiB、单文件
-              &gt; 256 KiB、文件总数 &gt; 200。详见安全策略。
+              不允许:任何二进制文件(.pyc / .so / .exe / 大图等)、上传整包体积 &gt; 5 MiB、单文件
+              &gt; 2 MiB、文件总数 &gt; 500。详见安全策略。
             </Callout>
           </Section>
 

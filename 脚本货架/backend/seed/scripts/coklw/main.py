@@ -8,26 +8,33 @@
    GET /wp-admin/admin-ajax.php?_nonce=<n>&action=07e2fafdb61c964ff31938b1ac72ace4&type=goSign
 4. code==0 + msg 含"签到" → success;否则 failure
 
+v1.2.1 增量增强:
+- 新增 context.data_dir/cookie_cache.json(0o600 权限,绑定账号 + base_url 指纹)持久化缓存:
+  优先复用缓存 Cookie → 失效再试 config.cookie → 仍失效再调 do_login 并刷新缓存,避免每日重复登录触发风控
+- 修正签到结果判定顺序:优先识别 "已签"/"签过"(already_signed=True),再走通用成功关键字匹配
+- 所有失败 RunResult.data 统一补齐结构化 stage / error_class / suggestion 诊断字段
+
 v1.2.0 维护修复:
 - 同步最新站点域名 https://moeatlas.xyz,支持配置字段 base_url(以后换域名无需改代码)
 - 修复 Cookie domain 硬编码 "coklw.net" 导致换域名后纯 Cookie 永远无法发送的 Bug
 - Cookie/UA 清洗(自动剥除误粘的 Cookie: 前缀与换行,拦截非 ASCII 防 httpx 编码崩溃)
 - 对瞬时 5xx/52x 与传输层超时/断连增加有界指数退避重试(绝不对 403/429 重试);403 给出域名迁移提示
-- 修复 __main__ 本地测试入口 run_id=0/instance_id=0 永远触发 dry-run 短路的 Bug
-- 修复 timeout_sec=None 异常,并兜底 manual 触发跳过随机延迟
-
 主程序契约:见 `进度/设计/后端架构.md` § 3.3。
 本文件可独立用 `python main.py` 测试,见底部 __main__ 块。
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import logging
 import os
 import random
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -65,6 +72,9 @@ LOGGED_IN_COOKIE_PREFIX = "wordpress_logged_in_"
 RETRYABLE_STATUS_CODES = frozenset({500, 502, 503, 504, 520, 521, 522, 523, 524, 525})
 RETRY_BACKOFFS_SEC = (3, 10)
 
+
+# 持久化登录 Cookie 缓存文件名（保存在实例独立 data_dir 下）
+COOKIE_CACHE_FILENAME = "cookie_cache.json"
 
 # ---------------------------------------------------------------------------
 # RunResult — 与主程序 sandbox runner 协议一致
@@ -371,6 +381,163 @@ def do_login(
     logger.info(f"账密登录成功: {user.get('name') or account}")
 
 
+
+# ---------------------------------------------------------------------------
+# Cookie 持久化缓存与结构化错误诊断
+# ---------------------------------------------------------------------------
+
+def _cookie_cache_fingerprint(base_url: str, account: str) -> str:
+    """生成绑定站点根地址与登录账号的缓存指纹，切换账号或域名时自动隔离失效。"""
+    normalized_url = _normalize_base_url(base_url).lower()
+    normalized_acc = (account or "").strip().lower()
+    return hashlib.sha256(f"{normalized_url}|{normalized_acc}".encode()).hexdigest()
+
+
+def _resolve_cookie_cache_path(context: Any) -> Path | None:
+    """解析实例私有 data_dir 下的 cookie_cache.json 路径。"""
+    raw_dir = getattr(context, "data_dir", None)
+    if not raw_dir:
+        return None
+    return Path(str(raw_dir)) / COOKIE_CACHE_FILENAME
+
+
+def _load_cached_cookie(
+    cache_path: Path | None,
+    *,
+    base_url: str,
+    account: str,
+    logger: logging.Logger,
+) -> str | None:
+    """读取并校验持久化缓存 Cookie；指纹不匹配或文件损坏时静默回退返回 None。"""
+    if cache_path is None or not cache_path.is_file():
+        return None
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        expected_fp = _cookie_cache_fingerprint(base_url, account)
+        if payload.get("fingerprint") != expected_fp:
+            logger.info("cookie_cache 指纹已变更（账号或站点域名改变），忽略旧缓存")
+            return None
+        cookie_str = _sanitize_cookie(payload.get("cookie"))
+        if not cookie_str or LOGGED_IN_COOKIE_PREFIX not in cookie_str:
+            return None
+        return cookie_str
+    except (OSError, ValueError, CoklwError) as exc:
+        logger.warning(f"读取 cookie_cache.json 失败，已忽略缓存: {exc}")
+        return None
+
+
+def _save_cached_cookie(
+    cache_path: Path | None,
+    client: httpx.Client,
+    *,
+    base_url: str,
+    account: str,
+    logger: logging.Logger,
+) -> None:
+    """将当前客户端 Cookie Jar 中的登录态以 0o600 权限原子持久化到 cookie_cache.json。"""
+    if cache_path is None:
+        return
+    domain = (urlparse(base_url).hostname or "").lower()
+    pairs: list[str] = []
+    has_logged_in_cookie = False
+    for c in client.cookies.jar:
+        if not c.name or not c.value:
+            continue
+        c_domain = (c.domain or "").lstrip(".").lower()
+        if domain and c_domain and c_domain != domain and not domain.endswith("." + c_domain):
+            continue
+        if c.name.startswith(LOGGED_IN_COOKIE_PREFIX):
+            has_logged_in_cookie = True
+        pairs.append(f"{c.name}={c.value}")
+
+    if not has_logged_in_cookie or not pairs:
+        return
+
+    payload = {
+        "version": 1,
+        "fingerprint": _cookie_cache_fingerprint(base_url, account),
+        "base_url": _normalize_base_url(base_url),
+        "updated_at": int(time.time()),
+        "cookie": "; ".join(pairs),
+    }
+    tmp_path: Path | None = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        with tempfile.NamedTemporaryFile(
+            dir=cache_path.parent, prefix=".cookie-cache-", delete=False
+        ) as f:
+            tmp_path = Path(f.name)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, 0o600)
+            f.write(raw_bytes)
+            f.flush()
+        os.replace(tmp_path, cache_path)
+        with contextlib.suppress(OSError):
+            os.chmod(cache_path, 0o600)
+        logger.info("已将最新登录 Cookie 写入持久化缓存 cookie_cache.json")
+    except OSError as exc:
+        logger.warning(f"写入 cookie_cache.json 失败（不影响本次签到）: {exc}")
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _classify_coklw_error(exc: CoklwError, default_stage: str) -> dict[str, Any]:
+    """将 CoklwError 映射为统一的结构化诊断字典（stage / error_class / suggestion）。"""
+    text = str(exc)
+    error_class = type(exc).__name__
+    if isinstance(exc, CookieMissingError):
+        return {
+            "stage": "config_check",
+            "error_class": error_class,
+            "suggestion": "请检查实例配置中的 Cookie 格式（需纯 ASCII 且含 wordpress_logged_in_*），或改用账号+密码登录",
+        }
+    if isinstance(exc, LoginFailedError):
+        return {
+            "stage": "login",
+            "error_class": error_class,
+            "suggestion": "账密自动登录失败，请核对邮箱与密码是否正确，或检查站点是否开启验证码风控、更换了域名（base_url）",
+        }
+    if isinstance(exc, NotLoggedInError):
+        return {
+            "stage": "login",
+            "error_class": error_class,
+            "suggestion": "登录 Cookie 已过期或缺失，请重新复制最新 Cookie，或在实例配置中填写账号+密码启用自动登录兜底",
+        }
+    if isinstance(exc, NonceMissingError):
+        return {
+            "stage": "check_status",
+            "error_class": error_class,
+            "suggestion": "状态接口未返回 _nonce 字段，站点主题可能改版或请求被风控拦截，请人工访问站点核实",
+        }
+    if "非 JSON" in text:
+        return {
+            "stage": "parse_response",
+            "error_class": error_class,
+            "suggestion": "站点接口返回非 JSON 内容（可能触发 Cloudflare 挑战页或站点维护页），请检查站点连通性与节点 IP",
+        }
+    if "HTTP 403" in text:
+        return {
+            "stage": default_stage,
+            "error_class": error_class,
+            "suggestion": "站点返回 HTTP 403，可能触发 Cloudflare 风控拦截或站点再次更换主域名，请检查 base_url、User-Agent 或切换节点 IP",
+        }
+    if "base_url" in text and default_stage == "config_check":
+        return {
+            "stage": "config_check",
+            "error_class": error_class,
+            "suggestion": "请在实例配置中填写以 http:// 或 https:// 开头的完整站点地址（如 https://moeatlas.xyz）",
+        }
+    stage = "sign_in" if "签到接口" in text else ("login" if "登录" in text or "Cookie 已失效" in text else default_stage)
+    return {
+        "stage": stage,
+        "error_class": error_class,
+        "suggestion": "请检查目标站点连通性、base_url 域名配置以及账号/Cookie 凭证是否有效",
+    }
+
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
@@ -386,7 +553,11 @@ def run(config: dict, context: Any) -> RunResult:
         cookie = _sanitize_cookie(config.get("cookie"))
     except CoklwError as e:
         logger.error(f"配置校验失败: {e}")
-        return RunResult(success=False, message=str(e))
+        return RunResult(
+            success=False,
+            message=str(e),
+            data=_classify_coklw_error(e, "config_check"),
+        )
 
     account = (config.get("account") or "").strip()
     password = (config.get("password") or "").strip()
@@ -399,14 +570,21 @@ def run(config: dict, context: Any) -> RunResult:
     if not cookie and not has_creds:
         msg = "未配置 Cookie,也未配置「账号+密码」;请至少填一项(填账密可在 cookie 失效时自动登录)"
         logger.error(msg)
-        return RunResult(success=False, message=msg)
+        return RunResult(
+            success=False,
+            message=msg,
+            data={
+                "stage": "config_check",
+                "error_class": "CookieMissingError",
+                "suggestion": "请在实例配置中填写「账号+密码」（推荐，支持自动续期）或有效的登录 Cookie",
+            },
+        )
 
-    # 2) 随机延迟(manual 手动触发跳过延迟;scheduled 按 timeout_sec 兜底 cap)
+    # 2) 随机延迟(manual / test 触发跳过延迟;scheduled 按 timeout_sec 兜底 cap)
     trigger_type = str(getattr(context, "trigger_type", "scheduled") or "scheduled")
-    if trigger_type == "manual" and delay > 0:
-        logger.info(f"trigger_type=manual → 跳过 random_delay({delay}s)立即开始")
+    if trigger_type in ("manual", "test") and delay > 0:
+        logger.info(f"trigger_type={trigger_type} → 跳过 random_delay({delay}s)立即开始")
         delay = 0
-
     instance_timeout = int(getattr(context, "timeout_sec", None) or 0)
     deadline = (time.monotonic() + instance_timeout - 10) if instance_timeout > 20 else None
     if instance_timeout > 0 and delay > instance_timeout - 60:
@@ -442,6 +620,9 @@ def run(config: dict, context: Any) -> RunResult:
     raw_timeout = int(getattr(context, "timeout_sec", None) or 30)
     http_timeout = max(10, min(raw_timeout - 10, 60))
 
+    cache_path = _resolve_cookie_cache_path(context)
+    current_stage = "check_status"
+
     try:
         with httpx.Client(
             headers=headers,
@@ -449,20 +630,59 @@ def run(config: dict, context: Any) -> RunResult:
             timeout=http_timeout,
             http2=False,  # 避免 cloudflare 偶发 H2 SETTINGS 异常
         ) as client:
-            if cookie:
-                _load_cookie_into_jar(client, cookie, base_url=base_url)
+            status: dict | None = None
 
-            # 3) 拉状态;cookie 失效/缺失且配了账密 → 账密登录后重试
-            try:
-                status = fetch_status(client, logger, require_login=True, base_url=base_url, deadline=deadline)
-            except NotLoggedInError as e:
+            # 3a) 优先复用持久化缓存 Cookie（避免每日重复调登录接口触发风控）
+            cached_cookie = _load_cached_cookie(
+                cache_path, base_url=base_url, account=account, logger=logger
+            )
+            if cached_cookie:
+                client.cookies.clear()
+                _load_cookie_into_jar(client, cached_cookie, base_url=base_url)
+                try:
+                    status = fetch_status(
+                        client, logger, require_login=True, base_url=base_url, deadline=deadline
+                    )
+                    logger.info("命中本地持久化 Cookie 缓存，免登录直接复用会话")
+                except NotLoggedInError:
+                    logger.info("持久化缓存 Cookie 已过期，回退尝试配置凭证...")
+                    client.cookies.clear()
+                    status = None
+
+            # 3b) 缓存未命中或已失效时，尝试用户显式配置的 config.cookie
+            if status is None and cookie:
+                client.cookies.clear()
+                _load_cookie_into_jar(client, cookie, base_url=base_url)
+                try:
+                    status = fetch_status(
+                        client, logger, require_login=True, base_url=base_url, deadline=deadline
+                    )
+                except NotLoggedInError as e:
+                    if not has_creds:
+                        raise NotLoggedInError(
+                            "Cookie 已失效或缺失,且未配置账号+密码,无法自动登录;"
+                            "请更新 Cookie,或填写账号+密码启用自动登录兜底"
+                        ) from e
+                    logger.info("配置的 Cookie 已过期，切换至账密自动登录...")
+                    client.cookies.clear()
+                    status = None
+
+            # 3c) 均不可用时，使用账密自动登录并将新 Cookie Jar 持久化到缓存
+            if status is None:
                 if not has_creds:
-                    raise CoklwError(
+                    raise NotLoggedInError(
                         "Cookie 已失效或缺失,且未配置账号+密码,无法自动登录;"
                         "请更新 Cookie,或填写账号+密码启用自动登录兜底"
-                    ) from e
+                    )
+                current_stage = "login"
                 do_login(client, account, password, logger, base_url=base_url, deadline=deadline)
-                status = fetch_status(client, logger, require_login=True, base_url=base_url, deadline=deadline)
+                current_stage = "check_status"
+                status = fetch_status(
+                    client, logger, require_login=True, base_url=base_url, deadline=deadline
+                )
+                _save_cached_cookie(
+                    cache_path, client, base_url=base_url, account=account, logger=logger
+                )
 
             nonce = status["_nonce"]
             user_obj = status.get("user") or {}
@@ -488,24 +708,12 @@ def run(config: dict, context: Any) -> RunResult:
                     "状态接口未返回 customPointSignDaily 字段,无法预判;直接尝试签到"
                 )
 
-            # 4) 调签到
+            # 4) 调签到（注意判定顺序：先识别“已签”/“签过”，再识别通用成功关键字）
+            current_stage = "sign_in"
             sign_resp = do_sign(client, nonce, logger, base_url=base_url, deadline=deadline)
             code = sign_resp.get("code")
             msg = sign_resp.get("msg") or ""
             logger.info(f"签到接口响应: code={code}, msg={msg!r}")
-
-            if code == 0 and _success_msg_match(msg):
-                return RunResult(
-                    success=True,
-                    message=msg or "签到成功",
-                    data={
-                        "already_signed": False,
-                        "user": user_name,
-                        "point": point,
-                        "base_url": base_url,
-                        "response": sign_resp,
-                    },
-                )
 
             if code == 0 and ("已签" in msg or "签过" in msg):
                 return RunResult(
@@ -520,22 +728,54 @@ def run(config: dict, context: Any) -> RunResult:
                     },
                 )
 
+            if code == 0 and _success_msg_match(msg):
+                return RunResult(
+                    success=True,
+                    message=msg or "签到成功",
+                    data={
+                        "already_signed": False,
+                        "user": user_name,
+                        "point": point,
+                        "base_url": base_url,
+                        "response": sign_resp,
+                    },
+                )
+
             return RunResult(
                 success=False,
                 message=f"签到失败: code={code}, msg={msg!r}",
-                data={"response": sign_resp, "base_url": base_url},
+                data={
+                    "stage": "sign_in",
+                    "error_class": "SignFailedError",
+                    "suggestion": "签到接口返回失败响应，请检查返回消息、账号状态或确认站点接口是否改版",
+                    "response": sign_resp,
+                    "base_url": base_url,
+                },
             )
 
     except CoklwError as e:
         logger.error(f"业务错误: {e}")
-        return RunResult(success=False, message=str(e))
+        return RunResult(
+            success=False,
+            message=str(e),
+            data=_classify_coklw_error(e, current_stage),
+        )
     except httpx.HTTPError as e:
         logger.error(f"网络错误: {type(e).__name__}: {e}")
+        is_timeout = isinstance(e, httpx.TimeoutException)
         return RunResult(
             success=False,
             message=f"网络错误({type(e).__name__}): {e}",
+            data={
+                "stage": "timeout" if is_timeout else current_stage,
+                "error_class": type(e).__name__,
+                "suggestion": (
+                    "请求目标站点超时，请检查节点网络连通性、代理设置或适当调大实例超时时间"
+                    if is_timeout
+                    else "网络传输失败，请检查目标站点域名（base_url）是否可访问、DNS 解析及代理配置"
+                ),
+            },
         )
-
 
 def _chunked_sleep(total_sec: int, chunk: int = 30) -> None:
     """分块 sleep,降低长延迟期间无法响应中断的风险。"""

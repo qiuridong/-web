@@ -1,18 +1,34 @@
+/**
+ * <RuntimePanel> — 系统运行参数配置面板
+ *
+ * 分组管理调度并发、日志保留与自动定时清理、脚本扫描与登录安全策略。
+ * 每项设置独立保存并按服务端返回的生效时机提示；同时支持一键手动清理过期执行记录。
+ */
 import { useEffect, useState } from 'react';
-import { Bell, Clock, Loader2, ScanSearch, Save, type LucideIcon } from 'lucide-react';
+import { Bell, Clock, Eraser, Loader2, ScanSearch, Save, type LucideIcon } from 'lucide-react';
 import {
   useSettings,
   useUpdateSetting,
   type SettingValue,
 } from '@/api/hooks/settings';
+import { useCleanupRuns } from '@/api/hooks/runs';
 import { QueryFeedback } from '@/components/common/QueryFeedback';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Badge } from '@/components/ui/badge';
 import { SectionCard } from '@/components/common/SectionCard';
-
 const FIELDS = [
   {
     key: 'timezone',
@@ -43,6 +59,20 @@ const FIELDS = [
     min: 1024,
     max: 16777216,
     note: '分别限制标准输出与错误输出的保留大小。',
+  },
+  {
+    key: 'runs_autoclean_enabled',
+    label: '每日自动定时清理',
+    kind: 'boolean',
+    note: '默认开启；后台每日自动清理超过保留天数的执行记录、历史轮转日志归档、在线编辑旧备份与失败诊断截图。',
+  },
+  {
+    key: 'retention_days',
+    label: '日志与执行记录保留天数',
+    kind: 'number',
+    min: 1,
+    max: 3650,
+    note: '超过该天数的历史执行记录与磁盘过期归档将被自动回收（范围 1 ~ 3650 天）。',
   },
   {
     key: 'script_scan_interval_sec',
@@ -207,20 +237,53 @@ function SettingRow({
   );
 }
 
-const GROUPS: { title: string; description: string; icon: LucideIcon; keys: Field['key'][] }[] = [
+/** 旧版后端若尚未返回新增的日志清理配置项时，在已有 settings 数据对象上提供兜底回显 */
+const FALLBACK_SETTINGS: Partial<Record<Field['key'], SettingValue>> = {
+  runs_autoclean_enabled: {
+    key: 'runs_autoclean_enabled',
+    value: true,
+    is_secret: false,
+    applies: 'immediate',
+  },
+  retention_days: {
+    key: 'retention_days',
+    value: 30,
+    is_secret: false,
+    applies: 'immediate',
+  },
+};
+
+const GROUPS: {
+  id: string;
+  title: string;
+  description: string;
+  icon: LucideIcon;
+  keys: Field['key'][];
+}[] = [
   {
+    id: 'schedule',
     title: '调度与执行',
-    description: '时区、并发、超时与日志保留。',
+    description: '时区、并发、超时与单次输出缓冲大小。',
     icon: Clock,
     keys: ['timezone', 'concurrent_runs_max', 'default_timeout_sec', 'default_max_log_bytes'],
   },
   {
+    id: 'log-retention',
+    title: '日志保留与定时清理',
+    description:
+      '主面板（app.log / error.log）与远程节点（agent.log / error.log）均已启用独立报错分流与按体积自动轮转，配合每日定时任务自动回收过期记录。',
+    icon: Eraser,
+    keys: ['runs_autoclean_enabled', 'retention_days'],
+  },
+  {
+    id: 'script-scan',
     title: '脚本扫描',
     description: '自动发现 scripts/ 目录里新增或修改的脚本。',
     icon: ScanSearch,
     keys: ['script_scan_interval_sec', 'script_scan_on_startup'],
   },
   {
+    id: 'security',
     title: '通知与登录安全',
     description: '失败通知节奏、会话有效期与密码锁定策略。',
     icon: Bell,
@@ -228,8 +291,93 @@ const GROUPS: { title: string; description: string; icon: LucideIcon; keys: Fiel
   },
 ];
 
+/** 手动触发清理操作区：复用 useCleanupRuns({ keep_days }) 并提供二次确认防误触 */
+function ManualLogCleanupAction({ retentionDays }: { retentionDays: number }) {
+  const cleanup = useCleanupRuns();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [lastDeleted, setLastDeleted] = useState<number | null>(null);
+
+  const keepDays =
+    Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 3650
+      ? retentionDays
+      : 30;
+
+  return (
+    <div className="border-t border-border pt-4">
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center sm:gap-6">
+        <div className="min-w-0">
+          <p className="text-sm font-medium text-foreground">手动回收历史记录</p>
+          <p className="mt-1 max-w-xl text-[13px] leading-5 text-muted-foreground">
+            按当前保留周期（{keepDays} 天）立即清理数据库中的过期执行记录；正在排队或运行中的任务受保护不会删除。
+          </p>
+          {lastDeleted !== null ? (
+            <p role="status" className="mt-1.5 text-[13px] text-success">
+              最近一次清理已完成，共移除 {lastDeleted} 条过期执行记录。
+            </p>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={cleanup.isPending}
+            onClick={() => setConfirmOpen(true)}
+          >
+            {cleanup.isPending ? <Loader2 className="animate-spin" /> : <Eraser />}
+            立即清理过期日志
+          </Button>
+        </div>
+      </div>
+
+      {cleanup.isError ? (
+        <div className="mt-3">
+          <QueryFeedback error={cleanup.error} />
+        </div>
+      ) : null}
+
+      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认立即清理过期日志？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将立即删除早于 {keepDays} 天的历史执行记录（含标准输出与错误输出日志），该操作不可恢复。正在排队或执行中的任务不受影响。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={cleanup.isPending}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-danger text-danger-foreground hover:bg-danger/90"
+              disabled={cleanup.isPending}
+              onClick={(event) => {
+                event.preventDefault();
+                cleanup.mutate(
+                  { keep_days: keepDays },
+                  {
+                    onSuccess: (res) => {
+                      setLastDeleted(res.deleted);
+                      setConfirmOpen(false);
+                    },
+                  },
+                );
+              }}
+            >
+              {cleanup.isPending ? <Loader2 className="animate-spin" /> : <Eraser />}
+              确认清理
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
 export function RuntimePanel() {
   const query = useSettings();
+  const settingsData = query.data;
+  const hasLoadedSettings = Boolean(settingsData && Object.keys(settingsData).length > 0);
+  const rawRetention = Number(settingsData?.retention_days?.value ?? 30);
+
   return (
     <div className="flex flex-col gap-4 sm:gap-5">
       <p className="text-[13px] leading-6 text-muted-foreground">
@@ -247,13 +395,32 @@ export function RuntimePanel() {
         <Skeleton className="h-72 w-full rounded-2xl" />
       ) : (
         GROUPS.map((group) => {
-          const fields = FIELDS.filter((field) => group.keys.includes(field.key) && query.data?.[field.key]);
-          if (!fields.length) return null;
+          if (!settingsData) return null;
+          const entries = FIELDS.filter((field) => group.keys.includes(field.key))
+            .map((field) => ({
+              field,
+              setting:
+                settingsData[field.key] ??
+                (hasLoadedSettings ? FALLBACK_SETTINGS[field.key] : undefined),
+            }))
+            .filter(
+              (item): item is { field: Field; setting: SettingValue } => Boolean(item.setting),
+            );
+          if (!entries.length) return null;
           return (
-            <SectionCard key={group.title} title={group.title} description={group.description} icon={group.icon}>
-              {fields.map((field) => (
-                <SettingRow key={field.key} field={field} setting={query.data![field.key]!} />
+            <SectionCard
+              key={group.id}
+              id={`runtime-${group.id}`}
+              title={group.title}
+              description={group.description}
+              icon={group.icon}
+            >
+              {entries.map(({ field, setting }) => (
+                <SettingRow key={field.key} field={field} setting={setting} />
               ))}
+              {group.id === 'log-retention' ? (
+                <ManualLogCleanupAction retentionDays={rawRetention} />
+              ) : null}
             </SectionCard>
           );
         })

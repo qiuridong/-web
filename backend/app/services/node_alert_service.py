@@ -16,12 +16,12 @@ from app.db.models.node_alert import NodeAlert, NodeAlertDelivery
 from app.db.models.node_metric import NodeMetric
 from app.db.models.notification import NotificationChannel, NotificationRule
 from app.schemas.node_metric import NodeAlertResponse, NodeAlertSummary
-from app.services.node_metric_service import (
+from app.services._node_telemetry import (
     METRIC_STALE_AFTER_SEC,
     _aware,
     _percent,
+    compute_monitor_state,
     latest_metric_row,
-    monitor_state,
 )
 
 OFFLINE_THRESHOLD_SEC = 300
@@ -225,7 +225,7 @@ def evaluate_nodes(db: Session, *, now: datetime | None = None) -> None:
             continue
         _offline(db, node, by_node.get((node.id, "offline")), now)
         latest = latest_metric_row(db, node.id)
-        state = monitor_state(node, latest, now=now)
+        state = compute_monitor_state(node, latest, now=now)
         _metrics_stale(db, node, by_node.get((node.id, "metrics_stale")), state, now)
         recent_samples = list(db.scalars(select(NodeMetric).where(
             NodeMetric.node_id == node.id,
@@ -326,15 +326,17 @@ def summary(alert: NodeAlert, deliveries: list[NodeAlertDelivery], now: datetime
     )
 
 
-def active_alerts_by_node(db: Session) -> dict[int, list[NodeAlertSummary]]:
+def active_alerts_by_node(
+    db: Session, *, now: datetime | None = None
+) -> dict[int, list[NodeAlertSummary]]:
     alerts = list(db.scalars(select(NodeAlert).join(Node).where(
         NodeAlert.status == "active", Node.enabled.is_(True),
     ).order_by(NodeAlert.id)))
     deliveries = list(db.scalars(select(NodeAlertDelivery).where(NodeAlertDelivery.alert_id.in_([a.id for a in alerts])))) if alerts else []
     out: dict[int, list[NodeAlertSummary]] = {}
-    now = _now()
+    eval_now = now or _now()
     for alert in alerts:
-        out.setdefault(alert.node_id, []).append(summary(alert, [d for d in deliveries if d.alert_id == alert.id], now))
+        out.setdefault(alert.node_id, []).append(summary(alert, [d for d in deliveries if d.alert_id == alert.id], eval_now))
     return out
 
 

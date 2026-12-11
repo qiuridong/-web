@@ -1,7 +1,8 @@
 # JMComic(18comic.vip)每日签到 — 全真浏览器账密版
 
-> **最新版本：v1.9.0（2026-12-04）**
-> 6-17 起 Cloudflare 只认真实浏览器上下文，旧的 requests / fetch / curl_cffi 重放 cookie 方案均会 403。当前流程改为：Xvfb + SeleniumBase Pure CDP Mode (`sb_cdp`, 自动降级 UC) 过 CF → 持久化 Profile 优先复用 180 天登录态（失效时自动填账密并轮询等待 `$.post('/login')` 落袋，支持同会话重登一次） → `/user/` 或首页保底路径里点击签到按钮。
+> **最新版本：v1.10.0（2026-12-11）**
+> 6-17 起 Cloudflare 只认真实浏览器上下文，旧的 requests / fetch / curl_cffi 重放 cookie 方案均会 403。当前流程改为：Xvfb + SeleniumBase Pure CDP Mode (`sb_cdp`, 自动降级 UC) 过 CF → 持久化 Profile 优先复用 180 天登录态并自动进入 `/user/` 标准签到页（失效时自动填账密并轮询等待 `$.post('/login')` 落袋，支持同会话重登一次） → `/user/` 或首页保底路径（支持 `[data-dailyid]` 动态加载弹窗与真浏览器同源原生 XHR 兜底）完成签到。
+> v1.10.0 根治 v1.9.0 持久化会话命中首页 `data-dailyid` 后停留在首页导致找不到 `.login-bouns` 的故障，修复浮层清理误锁 `#bouns-popup`，补齐签到阶段故障截图与 15 张/14 天自动滚动清理及结构化阶段/修复建议诊断。
 > v1.9.0 基于 101 次生产实测数据，根治历史 7/7 次“已过 CF 却在登录后 5s 抢跑误判 `JmLoginFailed`”的偶发失败，升级 `sb_cdp` 零 ChromeDriver 引擎，新增持久化 Profile、80KB/多语言 CF 挑战识别、多出口代理与 0-clearance 防烧分熔断。
 > v1.8.0 禁用弹窗拦截 + 站内同标签 `default_get()` 根治 Chrome 158 弹窗杀进程，新增 5s 代理预检、Chrome 错误页/驱动崩溃/源站 5xx 识别。
 > v1.7.2 修正 CF 状态误判：`cf_clearance` cookie 只作诊断，页面仍显示 `Just a moment` / Turnstile 时继续点击；只有页面真正离开挑战页才记录通过。
@@ -43,7 +44,7 @@
 | 内存 | ≥ 1.5 GB | 2 GB+ |
 | 磁盘 | ≥ 500 MB 余量 | — |
 | 网络 | 能访问 18comic.vip + Chrome 下载 + apt source | — |
-| **已实测节点** | **VPS-JM `198.51.100.10`** ✅ 33/33 验证 | **首选** |
+| **已实测节点** | **远程 Linux 节点（如 `us8-8` 经德国代理出口）** ✅ 实测通过 | **首选** |
 
 ### ❌ 主面板 Docker 容器**不能**直接跑
 

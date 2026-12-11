@@ -1,9 +1,8 @@
-"""脚本子进程沙箱执行。
+"""脚本子进程执行协议与实时日志通道。
 
-详见 `进度/设计/后端架构.md` § 3.4。
+子进程入口位于 ``backend/sandbox_runner.py``（独立于 ``app/`` 包树以实现导入路径隔离）。
 
-子模块:
-- sandbox.py        子进程入口,被 `python -m app.runner.sandbox` 调用
-- stdio_protocol.py stdin/stdout JSON 协议(__RUN_RESULT__ 标记)
-- log_broker.py     实时日志 in-memory broker(供 SSE 订阅)
+子模块：
+- stdio_protocol.py stdin/stdout JSON 协议（__RUN_RESULT__ 标记）
+- log_broker.py     实时日志内存分发器（供 SSE 订阅）
 """

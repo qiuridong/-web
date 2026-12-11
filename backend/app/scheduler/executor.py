@@ -25,13 +25,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -73,12 +74,12 @@ DEFAULT_MAX_LOG_BYTES: int = 262144  # 256 KiB
 #: result_data_json 上限
 RESULT_DATA_MAX: int = 16384  # 16 KiB
 
-#: 主程序定位 — backend/ 绝对路径(audit Critical #1 后,不再用作 PYTHONPATH)
+#: 主程序定位 — backend/ 绝对路径（独立定位 sandbox_runner.py，不透传为 PYTHONPATH）
 _BACKEND_DIR: Path = Path(__file__).resolve().parents[2]
 
 
 # ============================================================
-# 活跃子进程注册表(audit Critical #2)
+# 活跃子进程注册表
 # ============================================================
 #: 记录 run_id → asyncio.subprocess.Process 的活跃子进程
 #: 设计稿 § 2.4:``cancel_run`` 需要拿到 proc 才能 SIGTERM/SIGKILL
@@ -139,7 +140,7 @@ async def terminate_active_process(run_id: int) -> bool:
 # 工具
 # ============================================================
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _truncate(buf: bytes, limit: int) -> tuple[str, bool]:
@@ -292,12 +293,12 @@ async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             await asyncio.wait_for(killer.wait(), timeout=5)
-        except (OSError, asyncio.TimeoutError):
+        except (TimeoutError, OSError):
             if proc.returncode is None:
                 proc.kill()
         try:
             await asyncio.wait_for(proc.wait(), timeout=5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error("进程树终止超时 pid={}", proc.pid)
         return
 
@@ -309,10 +310,8 @@ async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
     except (ProcessLookupError, PermissionError):
         return
 
-    try:
+    with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(proc.wait(), timeout=KILL_GRACE_SEC)
-    except asyncio.TimeoutError:
-        pass
 
     # grace 过了还活着 → 强杀
     try:
@@ -321,7 +320,7 @@ async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
         return
     try:
         await asyncio.wait_for(proc.wait(), timeout=5)
-    except asyncio.TimeoutError:  # pragma: no cover — 极端情况
+    except TimeoutError:  # pragma: no cover — 极端情况
         logger.error(f"子进程 SIGKILL 后仍未退出 pid={proc.pid}")
 
 
@@ -340,6 +339,61 @@ def _load_fields(script: Script) -> list[ManifestField]:
         raise ValueError("fields_schema_json 顶层必须是数组")
     return [ManifestField.model_validate(item) for item in raw]
 
+
+
+def _diagnose_abnormal_exit(
+    exit_code: int, stderr_text: str
+) -> tuple[str, dict[str, Any]]:
+    """当子进程异常退出且未输出 ``__RUN_RESULT__`` 协议帧时，生成结构化诊断与修复建议。"""
+    lines = [ln.strip() for ln in (stderr_text or "").splitlines() if ln.strip()]
+    tail_line = lines[-1][:220] if lines else ""
+    stderr_tail = "\n".join(lines[-8:])[-1000:] if lines else ""
+
+    def _find_exc_line(prefixes: tuple[str, ...]) -> str:
+        for ln in reversed(lines):
+            if any(ln.startswith(p) or f"{p}:" in ln for p in prefixes):
+                return ln[:240]
+        return tail_line
+
+    if exit_code in (-9, 137):
+        stage = "runtime_exception"
+        error_class = "OutOfMemoryOrKilled"
+        suggestion = (
+            "子进程被 SIGKILL(-9/137) 强制终止，通常是内存耗尽触发系统 OOM Killer"
+            "（例如无头浏览器或大数据解析峰值内存超限），请检查可用内存、配置 Swap 或优化脚本内存占用"
+        )
+        detail = f" (stderr: {tail_line})" if tail_line else ""
+        message = f"子进程异常退出 exit_code={exit_code}（疑似 OOM 内存不足被强杀）{detail} —— {suggestion}"
+    elif "ModuleNotFoundError" in stderr_text or "ImportError" in stderr_text:
+        is_mnf = "ModuleNotFoundError" in stderr_text
+        stage = "dependency_install"
+        error_class = "ModuleNotFoundError" if is_mnf else "ImportError"
+        matched = _find_exc_line(("ModuleNotFoundError", "ImportError"))
+        suggestion = "运行环境缺少所需 Python 依赖包，请在脚本 requirements.txt 中声明并在运行节点安装该依赖"
+        message = f"子进程异常退出 exit_code={exit_code}: {matched} —— {suggestion}"
+    elif "IndentationError" in stderr_text or "SyntaxError" in stderr_text:
+        is_indent = "IndentationError" in stderr_text
+        stage = "script_load"
+        error_class = "IndentationError" if is_indent else "SyntaxError"
+        matched = _find_exc_line(("IndentationError", "SyntaxError"))
+        suggestion = "脚本存在 Python 语法或缩进错误，请结合 stderr 报错行号检查括号、冒号与缩进对齐"
+        message = f"子进程异常退出 exit_code={exit_code}: {matched} —— {suggestion}"
+    else:
+        stage = "runtime_exception"
+        error_class = "SubprocessCrash"
+        suggestion = "子进程未输出协议结果即崩溃退出，请结合 stderr 日志排查解释器环境或底层崩溃原因"
+        suffix = f": {tail_line}" if tail_line else ",未拿到 RunResult"
+        message = f"子进程异常退出 exit_code={exit_code}{suffix} —— {suggestion}"
+
+    data: dict[str, Any] = {
+        "stage": stage,
+        "error_class": error_class,
+        "exit_code": exit_code,
+        "suggestion": suggestion,
+    }
+    if stderr_tail:
+        data["traceback_tail"] = stderr_tail
+    return message[:512], data
 
 # ============================================================
 # 子流程执行 — 与 DB 解耦,纯执行
@@ -376,11 +430,8 @@ async def _run_subprocess(
         env_passthrough=env_passthrough,
     )
 
-    # audit Critical #1:用独立的 backend/sandbox_runner.py 启动 — **不**通过
-    # ``-m app.runner.sandbox``,因为后者要求 ``app/`` 可被 import,会逼我们传
-    # PYTHONPATH=backend/,等价于让脚本能 ``import app.core.crypto`` 拿密钥。
-    # sandbox_runner.py 是独立模块,启动后自己调 ``_isolate_sys_path`` 清 backend/
-    # 路径。注意这不是 OS 沙箱，不能保护同用户可读取的密钥文件。
+    # 通过独立的 backend/sandbox_runner.py 启动子进程，无需注入 PYTHONPATH=backend/，
+    # 子进程启动后自行执行 _isolate_sys_path 剥离宿主模块路径。
     _sandbox_path = _BACKEND_DIR / "sandbox_runner.py"
     cmd = [sys.executable, "-u", str(_sandbox_path)]
 
@@ -403,7 +454,11 @@ async def _run_subprocess(
             "exit_code": None,
             "duration_ms": int((time.monotonic() - start_ts) * 1000),
             "result_message": f"子进程启动失败: {type(exc).__name__}: {exc}",
-            "result_data": {},
+            "result_data": {
+                "stage": "script_load",
+                "error_class": type(exc).__name__,
+                "suggestion": "无法拉起 Python 子进程，请检查解释器路径、脚本工作目录是否存在及执行权限",
+            },
             "stdout": "",
             "stderr": f"[exec failed] {exc}",
             "stdout_truncated": False,
@@ -412,7 +467,7 @@ async def _run_subprocess(
             "finished_at": _utcnow(),
         }
 
-    # audit Critical #2:注册到活跃 process registry,供 cancel_run 找到
+    # 注册到活跃进程表，供 cancel_run 发送终止信号
     if context.run_id > 0:
         register_active_process(context.run_id, proc)
         if honor_cancel_intent:
@@ -485,7 +540,7 @@ async def _run_subprocess(
                     text = line.decode("utf-8", errors="replace").rstrip()
                     if text:
                         broker_publish(stream_name, text)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
     pumps = [
@@ -508,18 +563,16 @@ async def _run_subprocess(
             proc.pid,
         )
         # 写一条 stderr 通知到 broker(也会落 sink)
-        marker = f"[TIMEOUT after {timeout_sec}s, killing process tree]\n".encode("utf-8")
+        marker = f"[TIMEOUT after {timeout_sec}s, killing process tree]\n".encode()
         stderr_buf.extend(marker)
         if broker_publish is not None:
-            try:
+            with contextlib.suppress(Exception):
                 broker_publish("stderr", marker.decode("utf-8").rstrip())
-            except Exception:  # noqa: BLE001
-                pass
         await _terminate_subprocess(proc)
     except asyncio.CancelledError:
         await _terminate_subprocess(proc)
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         # 任何其他异常 — 也尝试清理子进程
         logger.error(
             "executor 异常 instance_id={} run_id={} err={}",
@@ -534,9 +587,9 @@ async def _run_subprocess(
         for t in pumps:
             try:
                 await asyncio.wait_for(t, timeout=2)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+            except (TimeoutError, asyncio.CancelledError):
                 t.cancel()
-        # audit Critical #2:无论正常退出/超时/异常,都从活跃 process registry 移除
+        # 无论正常退出、超时或异常，统一从活跃进程表中注销
         if context.run_id > 0:
             cancelled = context.run_id in _CANCELLED_PROCESSES
             _CANCELLED_PROCESSES.discard(context.run_id)
@@ -576,7 +629,15 @@ async def _run_subprocess(
         status = "timeout"
         exit_code = -15  # 符合 § 3.3.2 约定
         message = f"脚本超时(>{timeout_sec}s),已强制终止"
-        data: dict[str, Any] = {}
+        data = {
+            "stage": "timeout",
+            "error_class": "TimeoutError",
+            "timeout_sec": timeout_sec,
+            "suggestion": (
+                f"脚本执行超过 {timeout_sec}s 上限被终止，请检查是否存在网络卡死，"
+                "或在实例配置中调大超时时间（需大于 random_delay_sec + 60）"
+            ),
+        }
     elif result_dict is not None:
         success = bool(result_dict.get("success", False))
         status = "success" if success else "failure"
@@ -585,15 +646,16 @@ async def _run_subprocess(
         if not isinstance(data, dict):
             data = {"_raw": str(data)[:RESULT_DATA_MAX]}
     elif exit_code == 0:
-        # 退出 0 但无 result 行 → 协议异常
         status = "error"
         message = "子进程退出 0 但未输出 __RUN_RESULT__ 行(协议异常)"
-        data = {}
+        data = {
+            "stage": "runtime_exception",
+            "error_class": "NoResultMarker",
+            "suggestion": "脚本可能提前调用了 os._exit(0) 或劫持了标准输出，请确保由 run(config, context) 正常返回 RunResult",
+        }
     else:
         status = "error"
-        message = f"子进程异常退出 exit_code={exit_code},未拿到 RunResult"
-        data = {}
-
+        message, data = _diagnose_abnormal_exit(exit_code, stderr_text)
     return {
         "status": status,
         "exit_code": exit_code,
@@ -613,7 +675,7 @@ async def _run_subprocess(
 # DB 协作 — 真实 run 走这条路径
 # ============================================================
 async def execute_run(
-    scheduler: "SchedulerService | None",
+    scheduler: SchedulerService | None,
     instance_id: int,
     *,
     trigger_type: str = "manual",
@@ -690,7 +752,7 @@ async def execute_run(
         # 代班中的实例若在去重窗口内已有执行(含正在跑的),跳过本次 scheduled 触发。
         # 只拦 scheduled;manual 是用户明确点的"立即运行",永不拦。
         if trigger_type == "scheduled" and _quick_instance.relay_active:
-            from app.services import relay_service as _relay  # noqa: PLC0415
+            from app.services import relay_service as _relay
 
             if _relay.has_recent_run(_quick_db, instance_id):
                 msg = "代班中且近期已执行,跳过本次定时触发(接力去重)"
@@ -788,7 +850,7 @@ async def execute_run(
             now = _utcnow()
             paused_until = instance.paused_until
             if paused_until is not None and paused_until.tzinfo is None:
-                paused_until = paused_until.replace(tzinfo=timezone.utc)
+                paused_until = paused_until.replace(tzinfo=UTC)
             if (
                 trigger_type == "scheduled"
                 and paused_until is not None
@@ -840,14 +902,18 @@ async def execute_run(
                     config = get_cipher().decrypt_dict(instance.config_blob)
                 else:
                     config = {}
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "config 解密失败 instance={}: {}", instance_id, exc
-                )
+            except Exception as exc:
                 run.status = "error"
                 run.exit_code = None
                 run.result_message = (
                     f"config 解密失败: {type(exc).__name__}"
+                )
+                run.result_data_json = _safe_dump_json(
+                    {
+                        "stage": "config_check",
+                        "error_class": type(exc).__name__,
+                        "suggestion": "实例加密配置解密失败（可能更换过 ENCRYPTION_KEY），请重新编辑实例并保存凭证",
+                    }
                 )
                 run.finished_at = _utcnow()
                 run.duration_ms = 0
@@ -855,6 +921,16 @@ async def execute_run(
                 db.commit()
                 _sync_instance_after_run(db, instance, run)
                 db.commit()
+                logger.error(
+                    "本地任务执行失败 run_id={} instance_id={} script_slug={} host={} status={} exit_code={} result_message={}",
+                    run.id,
+                    run.instance_id,
+                    run.script_slug,
+                    run.host,
+                    run.status,
+                    run.exit_code,
+                    run.result_message,
+                )
                 await _dispatch_notification(run_id, "error")
                 broker.close(run_id)
                 return run_id
@@ -862,21 +938,35 @@ async def execute_run(
             try:
                 fields = _load_fields(script)
                 config = validate_config(config, fields)
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "config schema 二次校验失败 instance={}: {}", instance_id, exc
-                )
+            except Exception as exc:
                 run.status = "error"
                 run.exit_code = None
                 run.result_message = (
                     f"config schema 校验失败: {type(exc).__name__}: {exc}"
                 )[:512]
+                run.result_data_json = _safe_dump_json(
+                    {
+                        "stage": "config_check",
+                        "error_class": type(exc).__name__,
+                        "suggestion": "实例配置不符合脚本最新 manifest 字段约束，请打开实例设置核对必填项与类型后重新保存",
+                    }
+                )
                 run.finished_at = _utcnow()
                 run.duration_ms = 0
                 run.host = _hostname()
                 db.commit()
                 _sync_instance_after_run(db, instance, run)
                 db.commit()
+                logger.error(
+                    "本地任务执行失败 run_id={} instance_id={} script_slug={} host={} status={} exit_code={} result_message={}",
+                    run.id,
+                    run.instance_id,
+                    run.script_slug,
+                    run.host,
+                    run.status,
+                    run.exit_code,
+                    run.result_message,
+                )
                 await _dispatch_notification(run_id, "error")
                 broker.close(run_id)
                 return run_id
@@ -947,8 +1037,7 @@ async def execute_run(
                 broker.close(run_id)
                 return run_id
 
-            # audit Critical #2:若 run 已被 cancel_run 翻成 cancelled(外部信号已生效),
-            # 保持 cancelled 状态;只把 stdout/stderr 之类的填上,不覆盖 status
+            # 若 run 在执行期间已被 cancel_run 置为 cancelled，保留取消状态，仅回填输出流与耗时
             already_cancelled = run.status == "cancelled"
             if not already_cancelled:
                 run.status = result["status"]
@@ -972,6 +1061,17 @@ async def execute_run(
             if instance is not None:
                 _sync_instance_after_run(db, instance, run)
             db.commit()
+            if run.status in ("failure", "error", "timeout"):
+                logger.error(
+                    "本地任务执行失败 run_id={} instance_id={} script_slug={} host={} status={} exit_code={} result_message={}",
+                    run.id,
+                    run.instance_id,
+                    run.script_slug,
+                    run.host,
+                    run.status,
+                    run.exit_code,
+                    run.result_message,
+                )
 
             # 广播 status 终态
             broker.publish_status(
@@ -985,16 +1085,14 @@ async def execute_run(
             )
 
         # ===== [13] 失败重试(先判断,只在不重试时才发通知,避免每次重试都刷屏)=====
-        # 设计稿 § 4.5:"最终通知按最后一次结果触发(避免每次重试都发通知刷屏)"
-        # audit Critical #2:若被外部 cancel(cancel_run 在另一 session 翻了 run.status),
-        # final_status 应是 'cancelled' → 不重试不发通知;否则按 result["status"] 来
+        # 最终通知仅在重试链结束时触发；若已被外部置为 cancelled 则不触发重试与失败通知
         final_status = result["status"]
         try:
             with SessionLocal() as _check_db:
                 _r = _check_db.get(Run, run_id)
                 if _r is not None and _r.status == "cancelled":
                     final_status = "cancelled"
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
         success = final_status == "success"
@@ -1026,7 +1124,7 @@ async def execute_run(
                     delay,
                     attempt + 1,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 will_retry = False
                 logger.error("调度重试失败 instance={}: {}", instance_id, exc)
 
@@ -1050,9 +1148,9 @@ async def _dispatch_notification(run_id: int, event: str) -> None:
     - 整体 try/except,失败只写日志(dispatcher 内部也有兜底,这里是双保险)
     """
     try:
-        from app.core.crypto import get_cipher  # noqa: PLC0415
-        from app.notifications.apprise_client import get_pool  # noqa: PLC0415
-        from app.notifications.dispatcher import (  # noqa: PLC0415
+        from app.core.crypto import get_cipher
+        from app.notifications.apprise_client import get_pool
+        from app.notifications.dispatcher import (
             dispatch_run_event,
         )
     except ImportError as exc:
@@ -1083,7 +1181,7 @@ async def _dispatch_notification(run_id: int, event: str) -> None:
                 event,
                 sent,
             )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         # dispatcher 内部已 try 兜底,这里再兜一次 — 任何 import / DB 问题都不会
         # 影响 executor 的主流程
         logger.warning(
@@ -1157,8 +1255,8 @@ async def run_instance_test(instance_id: int) -> dict[str, Any]:
 
 def _execution_limits(db: Session, instance: Instance, script: Script) -> tuple[int, int]:
     """Explicit instance > explicit manifest > configurable global fallback."""
-    from app.plugins.manifest import parse_manifest
     from app.core.exceptions import ManifestInvalidError
+    from app.plugins.manifest import parse_manifest
 
     timeout = int(settings_service.get(db, "default_timeout_sec"))
     try:
@@ -1176,27 +1274,32 @@ def _execution_limits(db: Session, instance: Instance, script: Script) -> tuple[
 # ============================================================
 def _hostname() -> str | None:
     try:
-        import socket as _socket  # noqa: PLC0415
+        import socket as _socket
 
         return _socket.gethostname()[:64]
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
 def _safe_dump_json(data: Any) -> str:
+    """安全序列化 result_data；超长或不可序列化时包装为合法 JSON 对象，防止破坏 JSON 语法。"""
     import json as _json
 
     try:
         text = _json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     except (TypeError, ValueError):
-        text = _json.dumps(
+        return _json.dumps(
             {"_unserializable": str(data)[:RESULT_DATA_MAX]},
             ensure_ascii=False,
+            separators=(",", ":"),
         )
     if len(text) > RESULT_DATA_MAX:
-        text = text[:RESULT_DATA_MAX] + "...[truncated]"
+        return _json.dumps(
+            {"_truncated": True, "_preview": text[:RESULT_DATA_MAX]},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     return text
-
 
 def _sync_instance_after_run(
     db: Session,
@@ -1243,11 +1346,11 @@ def _extract_env_passthrough(script: Script) -> list[str]:
     成本很小,且 manifest 通常没几行。
     """
     try:
-        from app.plugins.manifest import parse_manifest  # noqa: PLC0415
+        from app.plugins.manifest import parse_manifest
 
         manifest = parse_manifest(Path(script.manifest_path))
         return list(manifest.runtime.env_passthrough or [])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning(
             "re-parse manifest 失败 slug={}: {}", script.slug, exc
         )
@@ -1259,7 +1362,7 @@ def _extract_env_passthrough(script: Script) -> list[str]:
 # ============================================================
 async def _dispatch_remote_run(
     *,
-    scheduler: "SchedulerService | None" = None,
+    scheduler: SchedulerService | None = None,
     instance_id: int,
     pre_created_run_id: int | None,
     trigger_type: str,
@@ -1281,8 +1384,8 @@ async def _dispatch_remote_run(
 
     :returns: run_id;失败返 -1
     """
-    from app.db.models.node import Node  # noqa: PLC0415
-    from app.services import relay_service  # noqa: PLC0415
+    from app.db.models.node import Node
+    from app.services import relay_service
 
     with SessionLocal() as db:
         instance = db.get(Instance, instance_id)
@@ -1396,7 +1499,7 @@ async def _dispatch_remote_run(
 async def _try_relay(
     *,
     db: Session,
-    scheduler: "SchedulerService | None",
+    scheduler: SchedulerService | None,
     primary: Instance,
     node_slug: str,
     pre_created_run_id: int | None,
@@ -1411,7 +1514,7 @@ async def _try_relay(
         - ``None`` 表示没接上(未配备用 / 备用也不可用 / 被去重拦下),
           调用方继续走原有的"节点禁用 → cancelled / 掉线 → 留 pending"逻辑
     """
-    from app.services import relay_service  # noqa: PLC0415
+    from app.services import relay_service
 
     standby = relay_service.resolve_relay_target(db, primary)
     if standby is None:
@@ -1422,7 +1525,7 @@ async def _try_relay(
     paused_until = standby.paused_until
     if paused_until is not None:
         if paused_until.tzinfo is None:
-            paused_until = paused_until.replace(tzinfo=timezone.utc)
+            paused_until = paused_until.replace(tzinfo=UTC)
         if paused_until > now:
             logger.info(
                 "relay: 备用实例 {!r}(id={}) 暂停至 {},不接力",
@@ -1542,14 +1645,14 @@ async def _try_relay(
 def _reclaim_relays_for(
     db: Session,
     primary: Instance,
-    scheduler: "SchedulerService | None",
+    scheduler: SchedulerService | None,
 ) -> None:
     """主实例节点恢复可用 → 立即回收替它代班的备用实例。
 
     巡检任务(``tasks/relay.py``)也会做同样的事,这里是"节点一恢复就生效"的
     快路径,免得多等一轮巡检导致主备在同一分钟内都跑。
     """
-    from app.services import relay_service  # noqa: PLC0415
+    from app.services import relay_service
 
     target_id = primary.relay_target_instance_id
     if target_id is None:
@@ -1565,7 +1668,7 @@ def _reclaim_relays_for(
 
 
 def _register_with_scheduler(
-    scheduler: "SchedulerService | None", instance_id: int
+    scheduler: SchedulerService | None, instance_id: int
 ) -> None:
     """代班状态变化后同步 scheduler(注册 / 摘除备用实例的 cron job)。
 
@@ -1578,7 +1681,7 @@ def _register_with_scheduler(
             inst = db.get(Instance, instance_id)
             if inst is not None:
                 scheduler.register(inst)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning(
             "relay: scheduler.register 失败 instance={} err={}", instance_id, exc
         )
@@ -1592,9 +1695,9 @@ async def _dispatch_relay_notification(
     接力是静默发生的,必须让用户知道"主节点掉了、现在是备用在跑"。
     """
     try:
-        from app.core.crypto import get_cipher  # noqa: PLC0415
-        from app.notifications.apprise_client import get_pool  # noqa: PLC0415
-        from app.notifications.dispatcher import (  # noqa: PLC0415
+        from app.core.crypto import get_cipher
+        from app.notifications.apprise_client import get_pool
+        from app.notifications.dispatcher import (
             dispatch_relay_event,
         )
     except ImportError as exc:
@@ -1622,7 +1725,7 @@ async def _dispatch_relay_notification(
                 standby_id,
                 sent,
             )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning(
             "dispatch_relay_event 失败(已忽略) primary={} standby={} err={}",
             primary_id,

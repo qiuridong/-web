@@ -10,10 +10,14 @@ description: |
     `wordpress_logged_in_*`(+ `wordpress_sec_*`)粘成 `name1=val1; name2=val2`。
     有效期约 14 天,过期需手动更新(若同时填了账密则自动登录兜底,无需更新)。
 
+  ## v1.2.1 更新
+  - 新增 `cookie_cache.json` 持久化会话缓存（`0600` 权限，绑定账号与站点地址指纹），账密自动登录后自动落盘复用，避免每日重复登录触发风控。
+  - 修正签到响应的「已签到」优先判定顺序，补齐失败结果的结构化阶段与修复建议诊断字段。
+
   ## v1.2.0 更新
   - 默认域名同步至 `https://moeatlas.xyz` 并新增可选 `base_url` 配置(站点再换域名时无需改代码)。
   - 修复 Cookie domain 写死旧域名导致换域后 Cookie 失效的 Bug;增加 Cookie/UA 清洗与瞬时 5xx/网络重试。
-version: 1.2.0
+version: 1.2.1
 author: yunkelai
 homepage: https://moeatlas.xyz/
 

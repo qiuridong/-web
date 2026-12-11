@@ -26,8 +26,9 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -37,15 +38,22 @@ from app.db.models.node_metric import NodeMetric
 from app.schemas.node_metric import (
     AgentMetricsPayload,
     NodeMetricLatest,
-    NodeMetricCapabilities,
     NodeMetricSeries,
     NodeMonitorItem,
 )
+from app.services._node_telemetry import (
+    METRIC_STALE_AFTER_SEC,
+    _aware,
+    _node_metadata,
+    _percent,
+    compute_monitor_state,
+    latest_metric_row,
+)
+from app.services.node_alert_service import active_alerts_by_node
 from app.services.node_service import is_node_online
 
 # 相邻两点间隔超过这个值就不算速率(默认心跳 30s,给 4 倍容忍)
 MAX_RATE_GAP_SEC = 120.0
-METRIC_STALE_AFTER_SEC = 120
 # 指标保留期
 METRIC_RETENTION_HOURS = 24
 # 历史曲线默认桶数(24h / 288 = 5 分钟一个桶)
@@ -80,15 +88,9 @@ _METRIC_FIELDS = (
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
-
-def _aware(dt: datetime | None) -> datetime | None:
-    """SQLite 取回的 DateTime 可能丢 tzinfo,统一补成 UTC 再比较。"""
-    if dt is None:
-        return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-
+# _aware 由 _node_telemetry 提供并在模块级导出，保持向后兼容
 
 # ============================================================
 # 写
@@ -148,11 +150,7 @@ def _rate(
     return round(delta / elapsed, 2)
 
 
-def _percent(used: int | None, total: int | None) -> float | None:
-    if used is None or total is None or total <= 0:
-        return None
-    return round(max(0.0, min(100.0, used / total * 100.0)), 2)
-
+# _percent 由 _node_telemetry 提供并在模块级导出，保持向后兼容
 
 # ============================================================
 # 读 — /monitor 列表
@@ -164,11 +162,9 @@ def build_monitor_items(db: Session) -> list[NodeMonitorItem]:
     但节点数是个位数量级(本项目现网 2 个),且每次 LIMIT 2 走
     ``ix_node_metrics_node_ts`` 索引 —— 比为了省查询去写窗口函数划算得多。
     """
-    from app.services.node_alert_service import active_alerts_by_node
-
     nodes = list(db.scalars(select(Node).order_by(Node.id)).all())
-    active_alerts = active_alerts_by_node(db)
     now = _utcnow()
+    active_alerts = active_alerts_by_node(db, now=now)
     items: list[NodeMonitorItem] = []
 
     for node in nodes:
@@ -249,89 +245,8 @@ def build_monitor_items(db: Session) -> list[NodeMonitorItem]:
 def monitor_state(
     node: Node, latest: NodeMetric | None, *, now: datetime | None = None
 ) -> dict[str, Any]:
-    """Connection, capability and freshness are deliberately independent axes."""
-    now = now or _utcnow()
-    meta = _node_metadata(node)
-    info = meta.get("monitoring")
-    info = info if isinstance(info, dict) else {}
-    if node.is_local:
-        from app.services.host_metrics import collection_info
-
-        info = collection_info()
-    supported = info.get("metrics_supported")
-    supported = supported if isinstance(supported, bool) else None
-    if supported is None and (latest is not None or meta.get("_metrics_seen") is True):
-        supported = True
-    platform = meta.get("platform")
-    if supported is None and isinstance(platform, str) and platform != "linux":
-        supported = False
-    schema_version = info.get("schema_version")
-    interval = info.get("sample_interval_sec", 30)
-    capabilities = NodeMetricCapabilities(
-        metrics=supported,
-        schema_version=schema_version if type(schema_version) is int and schema_version > 0 else None,
-        sample_interval_sec=interval if type(interval) is int and 5 <= interval <= 3600 else 30,
-    )
-    if not node.enabled:
-        connection = "disabled"
-    elif node.is_local:
-        connection = "online"
-    elif node.last_seen_at is None:
-        connection = "pending"
-    else:
-        connection = "online" if (now - _aware(node.last_seen_at)).total_seconds() < 150 else "offline"
-    sample_at = _aware(latest.ts) if latest is not None else None
-    if sample_at is None and isinstance(meta.get("_metrics_sample_at"), str):
-        try:
-            sample_at = _aware(datetime.fromisoformat(meta["_metrics_sample_at"]))
-        except ValueError:
-            pass
-    age = max(0.0, (now - sample_at).total_seconds()) if sample_at is not None else None
-    error = meta.get("_metrics_error")
-    collector_error = info.get("collection_error")
-    if supported is False:
-        status, reason = "unsupported", "此运行平台未提供 Linux 资源采集能力"
-    elif error or collector_error:
-        status, reason = "error", "最近一次指标采集或保存失败；心跳独立保持"
-    elif sample_at is None:
-        status, reason = "pending", "等待首次有效采样；尚不能确定采集能力" if supported is None else "等待首次有效采样"
-    elif age is not None and age > METRIC_STALE_AFTER_SEC:
-        status, reason = "stale", "采样已超过新鲜度窗口，以下仅为最后一次观测值"
-        if latest is None:
-            reason = "原始样本记录已清理且最近采样已陈旧，等待新的有效采样"
-    elif latest is None:
-        status, reason = "pending", "最近样本记录已清理，等待新的有效采样"
-    else:
-        status, reason = "fresh", None
-    scope = info.get("collection_scope", "unknown")
-    if not isinstance(scope, str) or scope not in {"host", "container", "mixed", "unsupported", "unknown"}:
-        scope = "unknown"
-    detail = info.get("collection_scope_detail")
-    if not isinstance(detail, str) or not detail:
-        detail = "采集范围尚未上报；升级 Agent 后可获得明确口径"
-    return {
-        "connection_state": connection,
-        "metric_status": status,
-        "last_sample_at": sample_at,
-        "sample_age_sec": round(age, 1) if age is not None else None,
-        "metric_reason": reason,
-        "capabilities": capabilities,
-        "collection_scope": scope,
-        "collection_scope_detail": detail[:512],
-    }
-
-
-def _node_metadata(node: Node) -> dict[str, Any]:
-    import json  # noqa: PLC0415 - 仅此处需要
-
-    if not node.metadata_json:
-        return {}
-    try:
-        parsed = json.loads(node.metadata_json)
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
+    """连接状态、采集能力与样本新鲜度独立评估（支持测试替换 _utcnow）。"""
+    return compute_monitor_state(node, latest, now=now or _utcnow())
 
 # ============================================================
 # 读 — 历史曲线
@@ -427,23 +342,14 @@ def build_metric_series(
     return series
 
 
-def latest_metric_row(db: Session, node_id: int) -> NodeMetric | None:
-    """某节点最近一行采样(给测试/内部用)。"""
-    return db.scalars(
-        select(NodeMetric)
-        .where(NodeMetric.node_id == node_id)
-        .order_by(NodeMetric.ts.desc(), NodeMetric.id.desc())
-        .limit(1)
-    ).first()
-
 
 __all__: Sequence[str] = (
-    "record_metrics",
-    "purge_old_metrics",
-    "build_monitor_items",
+    "DEFAULT_BUCKETS",
+    "METRIC_RETENTION_HOURS",
     "build_metric_series",
+    "build_monitor_items",
     "default_buckets",
     "latest_metric_row",
-    "METRIC_RETENTION_HOURS",
-    "DEFAULT_BUCKETS",
+    "purge_old_metrics",
+    "record_metrics",
 )

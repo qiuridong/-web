@@ -16,7 +16,7 @@ import io
 import json
 import sqlite3
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -145,7 +145,7 @@ def backup_export(
     数据库一致性:用 sqlite3 内置 ``.backup`` 接口做在线快照(WAL 安全)。
     """
     settings = get_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     filename = f"checkin-panel-backup-{now.strftime('%Y%m%d-%H%M%S')}.zip"
 
     db_path = _resolve_sqlite_path(settings.database_url)
@@ -168,7 +168,7 @@ def backup_export(
             snapshot_path = Path(tmp_dir) / "db.sqlite3"
             try:
                 _sqlite_online_backup(db_path, snapshot_path)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 raise AppException(
                     "数据库一致性快照失败；未生成备份，请稍后重试",
                     details={"stage": "snapshot"},
@@ -194,7 +194,7 @@ def backup_export(
                 archive = buf.getvalue()
     except AppException:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise AppException(
             "备份文件打包或临时文件清理失败；未生成可下载备份，请检查存储和密钥文件",
             details={"stage": "archive"},
@@ -267,6 +267,7 @@ async def backup_import(
     生产数据无法回滚,留给运维手工确认。设计稿 § 9.3 已说明 v1 trade-off。
     """
     from starlette.concurrency import run_in_threadpool
+
     from app.services.backup_import_service import stage_backup
 
     parsed, staging_dir = await run_in_threadpool(
@@ -318,6 +319,7 @@ def get_setting(
         is_secret=bool(meta.get("is_secret", False)),
         updated_at=None,
         updated_by=None,
+        applies=settings_service.SETTING_APPLIES.get(key, "immediate"),
     )
 
 

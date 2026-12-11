@@ -21,11 +21,11 @@ from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import httpx
-from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, File, Query, Request, UploadFile, status
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.core.exceptions import (
@@ -216,16 +216,16 @@ async def upload_script(
         try:
             if tmp_parent.exists():
                 shutil.rmtree(tmp_parent, ignore_errors=True)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("清理 tmp_parent 失败 path={}", tmp_parent)
 
 
 # ============================================================
 # Upload from URL(脚本货架对接 · M3)
 # ============================================================
-#: 远端 zip 下载体积上限(4 MiB)— 比单 zip 解压上限(1 MiB)宽松,
-#: 给压缩比与传输头留余量;真正的脚本 bundle 通常 < 50 KB。
-MAX_REMOTE_ZIP_BYTES: int = 4 * 1024 * 1024
+#: 远端 zip 下载体积上限（8 MiB）— 比单 zip 解压上限（5 MiB）略宽松，
+#: 给 zip 归档头留余量，解压阶段仍按 MAX_ZIP_TOTAL_BYTES / MAX_FILE_BYTES 严格校验。
+MAX_REMOTE_ZIP_BYTES: int = 8 * 1024 * 1024
 
 #: 远端下载超时(秒)
 REMOTE_DOWNLOAD_TIMEOUT_SEC: float = 30.0
@@ -320,7 +320,7 @@ async def upload_script_from_url(
         try:
             if tmp_parent.exists():
                 shutil.rmtree(tmp_parent, ignore_errors=True)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("清理 tmp_parent 失败 path={}", tmp_parent)
 
 
@@ -450,7 +450,7 @@ async def write_script_file(
         try:
             script_service.scan_all(db, settings.scripts_dir.resolve())
             db.commit()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 "PUT manifest 后 scan_all 失败 slug={} err={}", slug, exc
             )
@@ -554,7 +554,7 @@ def _finalize_ingest(
             "version": detail["version"],
             "enabled": detail["enabled"],
         }
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning(
             "upload 入库后取 detail 失败(scan_all 应已入库) slug={} err={}",
             final_slug,
@@ -629,43 +629,42 @@ async def _download_zip_from_url(zip_url: str) -> bytes:
     try:
         async with httpx.AsyncClient(
             follow_redirects=True, timeout=timeout
-        ) as client:
-            async with client.stream(
-                "GET",
-                zip_url,
-                headers={"Accept": "application/zip, application/octet-stream, */*"},
-            ) as resp:
-                if resp.status_code != 200:
-                    raise ExternalServiceError(
-                        f"下载 zip 失败:远端返回 HTTP {resp.status_code}",
-                        details={"zip_url": zip_url, "status": resp.status_code},
-                    )
+        ) as client, client.stream(
+            "GET",
+            zip_url,
+            headers={"Accept": "application/zip, application/octet-stream, */*"},
+        ) as resp:
+            if resp.status_code != 200:
+                raise ExternalServiceError(
+                    f"下载 zip 失败:远端返回 HTTP {resp.status_code}",
+                    details={"zip_url": zip_url, "status": resp.status_code},
+                )
 
-                # Content-Length 快速预拒(若远端给了且超限)
-                cl = resp.headers.get("content-length")
-                if cl is not None:
-                    try:
-                        if int(cl) > MAX_REMOTE_ZIP_BYTES:
-                            raise PayloadTooLarge(
-                                f"远端 zip Content-Length {cl} > 上限 {MAX_REMOTE_ZIP_BYTES}",
-                                details={
-                                    "zip_url": zip_url,
-                                    "content_length": int(cl),
-                                    "limit": MAX_REMOTE_ZIP_BYTES,
-                                },
-                            )
-                    except ValueError:
-                        pass  # content-length 非数字,忽略,靠流式累计兜底
-
-                total = 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if total > MAX_REMOTE_ZIP_BYTES:
+            # Content-Length 快速预拒(若远端给了且超限)
+            cl = resp.headers.get("content-length")
+            if cl is not None:
+                try:
+                    if int(cl) > MAX_REMOTE_ZIP_BYTES:
                         raise PayloadTooLarge(
-                            f"远端 zip 下载超过上限 {MAX_REMOTE_ZIP_BYTES} 字节",
-                            details={"zip_url": zip_url, "limit": MAX_REMOTE_ZIP_BYTES},
+                            f"远端 zip Content-Length {cl} > 上限 {MAX_REMOTE_ZIP_BYTES}",
+                            details={
+                                "zip_url": zip_url,
+                                "content_length": int(cl),
+                                "limit": MAX_REMOTE_ZIP_BYTES,
+                            },
                         )
-                    chunks.append(chunk)
+                except ValueError:
+                    pass  # content-length 非数字,忽略,靠流式累计兜底
+
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_REMOTE_ZIP_BYTES:
+                    raise PayloadTooLarge(
+                        f"远端 zip 下载超过上限 {MAX_REMOTE_ZIP_BYTES} 字节",
+                        details={"zip_url": zip_url, "limit": MAX_REMOTE_ZIP_BYTES},
+                    )
+                chunks.append(chunk)
     except (ValidationError, PayloadTooLarge, ExternalServiceError):
         raise
     except httpx.HTTPError as exc:

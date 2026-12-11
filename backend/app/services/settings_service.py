@@ -30,7 +30,6 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import ValidationError
 from app.db.models.setting import Setting
 
-
 # ============================================================
 # 白名单 + 默认值 + 类型规则
 # ============================================================
@@ -44,9 +43,9 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
         "validator": lambda v: isinstance(v, int) and 1 <= v <= 3650,
     },
     "runs_autoclean_enabled": {
-        "default": False,
+        "default": True,
         "type": "bool",
-        "description": "是否启用执行记录定时自动清理(每日按 retention_days 删旧 run)",
+        "description": "是否启用执行记录与过期日志产物定时自动清理(每日按 retention_days 清理)",
         "is_secret": False,
         "validator": lambda v: isinstance(v, bool),
     },
@@ -227,6 +226,8 @@ _cache_lock = threading.Lock()
 
 # Additive API metadata: persisted settings have an explicit effective boundary.
 SETTING_APPLIES = {
+    "retention_days": "immediate",
+    "runs_autoclean_enabled": "immediate",
     "script_scan_on_startup": "restart",
     "session_ttl_hours": "next_login",
     "default_timeout_sec": "next_run",
@@ -399,7 +400,7 @@ def set_value(
 
 
 # 保留 set 作为别名(规格里要求,但实现避开了名字冲突)
-set = set_value  # noqa: A001 — 显式别名,使用方调 settings_service.set(...) 仍工作
+set = set_value
 
 
 # ============================================================
@@ -410,7 +411,7 @@ def ensure_defaults(db: Session) -> int:
 
     对已存在的 key 不动其值,只在缺失时插入默认值。
     """
-    import builtins  # noqa: PLC0415 — 局部 import,避免模块顶层污染
+    import builtins
     existing_keys: builtins.set[str] = builtins.set(
         db.scalars(select(Setting.key)).all()
     )

@@ -42,6 +42,8 @@ NODE_SLUG=""
 EXPLICIT_SCRIPTS=0
 EXPLICIT_PYTHON=0
 EXPLICIT_TZ=0
+EXPLICIT_LOG_DIR=0
+LOG_RETENTION_DAYS=30
 # 脚本所在目录 —— 仅当作为真实文件运行(离线本地安装)时可用;
 # `curl … | bash` 管道运行时 BASH_SOURCE 不是文件,SOURCE_DIR 留空 → 后续走网络下载。
 SOURCE_DIR=""
@@ -58,6 +60,7 @@ while [[ $# -gt 0 ]]; do
     --python) PYTHON_BIN="$2"; EXPLICIT_PYTHON=1; shift 2 ;;
     --timezone) TIMEZONE="$2"; EXPLICIT_TZ=1; shift 2 ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    --log-dir) LOG_DIR="$2"; EXPLICIT_LOG_DIR=1; shift 2 ;;
     -h|--help)
       cat <<HELP
 signin-agent 一键安装
@@ -78,6 +81,7 @@ signin-agent 一键安装
   --python BIN          Python 解释器(默认 $PYTHON_BIN)
   --timezone TZ         时区(默认 $TIMEZONE)
   --install-dir DIR     安装目录(默认 $INSTALL_DIR)
+  --log-dir DIR         日志目录(默认 $LOG_DIR,含滚动 agent.log 与 error.log)
 
 完成后:
   - systemctl status signin-agent  # 看状态
@@ -122,6 +126,10 @@ if [[ -f "$CONFIG_DIR/config.yaml" ]]; then
   if [[ "$EXPLICIT_TZ" -eq 0 ]]; then
     _v=$(_cfg_get timezone); [[ -n "$_v" ]] && TIMEZONE="$_v"
   fi
+  if [[ "$EXPLICIT_LOG_DIR" -eq 0 ]]; then
+    _v=$(_cfg_get log_dir); [[ -n "$_v" ]] && LOG_DIR="$_v"
+  fi
+  _v_ret=$(_cfg_get log_retention_days); [[ -n "$_v_ret" ]] && LOG_RETENTION_DAYS="$_v_ret"
   echo "ℹ️  检测到已有安装 → 升级模式(沿用 $CONFIG_DIR/config.yaml 的配置)"
 fi
 
@@ -332,6 +340,10 @@ data_dir: $DATA_DIR
 # 时区(影响子进程 TZ 环境变量)
 timezone: $TIMEZONE
 
+# 日志目录与保留天数(进程内置 RotatingFileHandler 自动轮转 agent.log 与独立 error.log)
+log_dir: $LOG_DIR
+log_retention_days: $LOG_RETENTION_DAYS
+
 # 日志级别(DEBUG / INFO / WARNING / ERROR)
 log_level: INFO
 CFGEOF
@@ -384,8 +396,10 @@ User=root
 ExecStart=$PYTHON_BIN $INSTALL_DIR/signin_agent.py --config $CONFIG_DIR/config.yaml
 Environment=TZ=$TIMEZONE
 Environment=PYTHONIOENCODING=utf-8
-StandardOutput=append:$LOG_DIR/agent.log
-StandardError=append:$LOG_DIR/agent.log
+# 标准流走 systemd journal，进程内置 RotatingFileHandler 独立维护 $LOG_DIR/{agent,error}.log，
+# 避免 systemd append:$LOG_DIR/agent.log 绕过日志轮转导致磁盘无限增长
+StandardOutput=journal
+StandardError=journal
 # always(而非 on-failure):进程无论因何退出都拉起(OOM SIGKILL/异常 exit/意外 exit 0);
 # 手动 systemctl stop 不受影响(systemd 对手动 stop 不触发 Restart)
 Restart=always
@@ -435,7 +449,8 @@ echo "  systemctl restart $SERVICE_NAME      # 重启"
 echo "  systemctl stop $SERVICE_NAME         # 停止"
 echo "  systemctl disable $SERVICE_NAME      # 禁用开机启动"
 echo "  journalctl -u $SERVICE_NAME -f       # 跟踪日志"
-echo "  tail -f $LOG_DIR/agent.log           # 跟踪日志(文件)"
+echo "  tail -f $LOG_DIR/agent.log           # 跟踪全量滚动日志"
+echo "  tail -f $LOG_DIR/error.log           # 仅跟踪错误日志(ERROR+)"
 echo
 echo "配置文件: $CONFIG_DIR/config.yaml(改完 restart 生效)"
 echo "脚本目录: $SCRIPTS_DIR(放 scripts/<slug>/main.py 等)"

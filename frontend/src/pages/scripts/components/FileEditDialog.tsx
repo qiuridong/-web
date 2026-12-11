@@ -1,19 +1,8 @@
 /**
- * <FileEditDialog> — 单文件在线编辑 / 查看(MVP-5 次流程)
+ * <FileEditDialog> — 脚本单文件在线编辑 / 查看弹窗
  *
- * 设计契约:`进度/设计/Web脚本编辑器.md` § 3.3。
- *
- * 模式:
- *   - mode='edit':可改 + 保存(自动 dry-run)+ Ctrl+S
- *   - mode='view':只读,不显示保存按钮
- *
- * 关键 UX:
- *   - CodeMirror 通过 React.lazy 加载,主 bundle 不带
- *   - Ctrl+S = 保存
- *   - 关闭前若有 unsaved changes → confirm
- *   - 保存中显示 spinner "正在 dry-run..."(后端 30 秒超时)
- *   - 保存失败(dry-run 没过)→ 红色 inline 错误区,Dialog 不关
- *   - 文件大小 > 256 KB → 显示警告,保存按钮 disabled
+ * 支持编辑模式（保存前可选自动 dry-run 校验、Ctrl+S 快捷键、未保存离开确认）与只读查看模式。
+ * 体积校验使用 UTF-8 真实字节长度，单文件上限 2 MiB，与后端、Agent 及脚本货架四端契约一致。
  */
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
@@ -47,11 +36,13 @@ import { cn } from '@/lib/utils';
 
 import { inferLanguageFromPath } from './fileLanguage';
 
-// React.lazy → Vite 自动拆 chunk
+// CodeMirror 按需懒加载，避免打入首屏主包
 const CodeMirrorLazyComp = lazy(() => import('./CodeMirrorLazy'));
 
-const MAX_FILE_BYTES = 256 * 1024; // 256 KB,与后端约束一致
+/** 单文件体积上限：2 MiB（四端统一契约） */
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
+const utf8Encoder = new TextEncoder();
 export interface FileEditDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -99,9 +90,11 @@ export function FileEditDialog({
   }, [open]);
 
   const isDirty = !readOnly && loadedContent !== undefined && draft !== loadedContent;
-  const tooBig = draft.length > MAX_FILE_BYTES;
+  // 按 UTF-8 真实字节数计算；仅在内容尚未加载完成时回退列表元信息大小，避免清空编辑器后回退旧值
+  const draftBytes = useMemo(() => utf8Encoder.encode(draft).byteLength, [draft]);
+  const currentBytes = loadedContent !== undefined ? draftBytes : (meta?.size ?? 0);
+  const tooBig = currentBytes > MAX_FILE_BYTES;
   const isSaving = saveMutation.isPending;
-
   const handleSave = useCallback(async () => {
     if (readOnly || isSaving || tooBig) return;
     setSaveError(null);
@@ -159,7 +152,7 @@ export function FileEditDialog({
                   tooBig && 'font-semibold text-danger',
                 )}
               >
-                {formatBytes(draft.length || meta?.size || 0)} / {formatBytes(MAX_FILE_BYTES)}
+                {formatBytes(currentBytes)} / {formatBytes(MAX_FILE_BYTES)}
               </span>
             </span>
             {meta?.mtime ? (
@@ -214,6 +207,12 @@ export function FileEditDialog({
             </Suspense>
           )}
         </div>
+
+        {tooBig ? (
+          <div role="alert" className="border-b border-danger/30 bg-danger/5 px-6 py-2 text-xs text-danger">
+            当前文件 UTF-8 体积（{formatBytes(currentBytes)}）超过单文件上限 {formatBytes(MAX_FILE_BYTES)}，请精简后再保存。
+          </div>
+        ) : null}
 
         {/* 错误区(dry-run 失败) */}
         {saveError ? (
@@ -289,7 +288,7 @@ export function FileEditDialog({
                 size="sm"
                 onClick={handleSave}
                 disabled={!isDirty || isSaving || tooBig || isLoading}
-                title={tooBig ? '文件超过 256 KB 上限' : 'Ctrl+S 等同'}
+                title={tooBig ? '文件超过 2 MiB 上限' : 'Ctrl+S 等同'}
               >
                 {isSaving ? (
                   <>

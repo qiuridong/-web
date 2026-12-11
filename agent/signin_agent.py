@@ -27,22 +27,26 @@ systemd 部署见 ``install.sh``。
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fnmatch
 import hashlib
 import io
 import json
 import logging
 import math
 import os
-import tempfile
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import UTC
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -62,7 +66,7 @@ except ImportError:
 # ============================================================
 # 常量
 # ============================================================
-AGENT_VERSION = "1.4.0"
+AGENT_VERSION = "1.4.1"
 DEFAULT_CONFIG_PATH = "/etc/signin-agent/config.yaml"
 RESULT_MARKER = "__RUN_RESULT__"
 
@@ -138,15 +142,11 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             return
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
         # Kill descendants even when the group leader already exited.
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -156,13 +156,26 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
 # MVP-2 · Bundle 同步
 # 本地脚本目录里的版本 marker 文件名(存远端 bundle_sha256)
 BUNDLE_MARKER_FILE = ".bundle_sha256"
-# 拉 bundle.zip HTTP 超时(主面板 < 1MiB,60s 充足)
+# 拉 bundle.zip HTTP 超时(主面板 <= 5 MiB,60s 充足)
 BUNDLE_FETCH_TIMEOUT_SEC = 60
-# bundle 单个文件上限(防恶意 zip)— 与 backend MAX_FILE_BYTES 对齐 256 KiB
-BUNDLE_FILE_MAX_BYTES = 256 * 1024
-# bundle 总未压缩上限 — 与 backend MAX_ZIP_TOTAL_BYTES 对齐 1 MiB
-BUNDLE_TOTAL_MAX_BYTES = 1 * 1024 * 1024
+# bundle 单个文件上限(防恶意 zip)— 与主面板 MAX_FILE_BYTES 四端对齐 2 MiB
+BUNDLE_FILE_MAX_BYTES = 2 * 1024 * 1024
+# bundle 总未压缩上限 — 与主面板 MAX_ZIP_TOTAL_BYTES 四端对齐 5 MiB
+BUNDLE_TOTAL_MAX_BYTES = 5 * 1024 * 1024
+# bundle 条目数上限 — 与主面板 MAX_ZIP_ENTRIES 对齐 500
+BUNDLE_MAX_ENTRIES = 500
 
+# 滚动日志文件单文件大小与保留份数（10 MiB × 5）
+LOG_ROTATE_MAX_BYTES = 10 * 1024 * 1024
+LOG_ROTATE_BACKUP_COUNT = 5
+
+# 本地磁盘日志与临时产物定时巡检清理间隔（每 6 小时）
+ARTIFACT_CLEANUP_INTERVAL_SEC = 6 * 3600
+# 单实例目录最多保留的最近 cf_error_* 截图数与保留天数
+MAX_CF_ERROR_SCREENSHOTS = 15
+CF_ERROR_RETENTION_DAYS = 14
+# scripts_dir 下残留 .tmp-* / .backup-* 目录过期秒数（1 小时）
+STALE_TMP_DIR_AGE_SEC = 3600
 # MVP-2 · sync 时保留的"运行时产物目录"(bundle 不含这些,但本地有就保留)
 # 这些目录由脚本运行时生成(selenium driver cache / 实例 data / cookies / etc),
 # 全目录替换式 sync 会丢掉,所以在 os.replace 前先 move 到 tmp 里保留。
@@ -189,6 +202,8 @@ class AgentConfig:
     python_bin: str = "/usr/bin/python3"
     sandbox_runner: Path = Path("/opt/signin-agent/sandbox_runner.py")
     data_dir: Path = Path("/var/lib/signin-agent/data")
+    log_dir: Path = Path("/var/log/signin-agent")
+    log_retention_days: int = 30
     timezone: str = "Asia/Shanghai"
     log_level: str = "INFO"
 
@@ -213,6 +228,8 @@ class AgentConfig:
                     data.get("sandbox_runner", "/opt/signin-agent/sandbox_runner.py")
                 ),
                 data_dir=Path(data.get("data_dir", "/var/lib/signin-agent/data")),
+                log_dir=Path(data.get("log_dir", "/var/log/signin-agent")),
+                log_retention_days=max(1, int(data.get("log_retention_days", 30) or 30)),
                 timezone=str(data.get("timezone", "Asia/Shanghai")),
                 log_level=str(data.get("log_level", "INFO")).upper(),
             )
@@ -221,17 +238,139 @@ class AgentConfig:
 
     def merge_args(self, args: argparse.Namespace) -> None:
         """命令行参数覆盖配置文件。"""
-        if args.master:
+        if getattr(args, "master", None):
             self.master_url = args.master.rstrip("/")
-        if args.token:
+        if getattr(args, "token", None):
             self.node_token = args.token
-        if args.scripts_dir:
+        if getattr(args, "scripts_dir", None):
             self.scripts_dir = Path(args.scripts_dir)
-        if args.python:
+        if getattr(args, "python", None):
             self.python_bin = args.python
-        if args.log_level:
+        if getattr(args, "log_dir", None):
+            self.log_dir = Path(args.log_dir)
+        if getattr(args, "log_level", None):
             self.log_level = args.log_level.upper()
 
+
+def configure_agent_logging(config: AgentConfig) -> logging.Logger:
+    """初始化 Agent 日志系统：stderr + RotatingFileHandler(agent.log + 独立 error.log)。
+
+    若日志目录无写权限或不可创建，自动降级为仅输出到 stderr，不阻断服务启动。
+    """
+    level_num = getattr(logging, str(config.log_level).upper(), logging.INFO)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    agent_logger = logging.getLogger("signin-agent")
+    agent_logger.setLevel(level_num)
+    agent_logger.propagate = False
+
+    # 关闭并移除旧 handler，防止测试或重入时产生重复日志与文件句柄泄漏
+    for old_handler in list(agent_logger.handlers):
+        agent_logger.removeHandler(old_handler)
+        with contextlib.suppress(Exception):
+            old_handler.close()
+
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setLevel(level_num)
+    stderr_handler.setFormatter(formatter)
+    agent_logger.addHandler(stderr_handler)
+
+    if config.log_dir:
+        try:
+            log_dir = Path(config.log_dir)
+            log_dir.mkdir(parents=True, exist_ok=True)
+
+            app_file_handler = RotatingFileHandler(
+                log_dir / "agent.log",
+                maxBytes=LOG_ROTATE_MAX_BYTES,
+                backupCount=LOG_ROTATE_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            app_file_handler.setLevel(level_num)
+            app_file_handler.setFormatter(formatter)
+            agent_logger.addHandler(app_file_handler)
+
+            err_file_handler = RotatingFileHandler(
+                log_dir / "error.log",
+                maxBytes=LOG_ROTATE_MAX_BYTES,
+                backupCount=LOG_ROTATE_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            err_file_handler.setLevel(logging.ERROR)
+            err_file_handler.setFormatter(formatter)
+            agent_logger.addHandler(err_file_handler)
+        except OSError as exc:
+            agent_logger.warning(
+                f"日志目录 {config.log_dir} 不可写，降级为仅 stderr 输出: {exc}"
+            )
+
+    return agent_logger
+
+
+def _diagnose_subprocess_crash(
+    exit_code: int, stderr_full: str
+) -> tuple[str, dict[str, Any]]:
+    """子进程未输出 __RUN_RESULT__ 即异常退出时，识别 OOM / 语法 / 依赖错误并提取关键行。"""
+    lines = [ln.strip() for ln in (stderr_full or "").splitlines() if ln.strip()]
+    tail_line = lines[-1][:220] if lines else ""
+    stderr_tail = "\n".join(lines[-8:])[-1000:] if lines else ""
+
+    def _find_line(keywords: tuple[str, ...]) -> str:
+        for ln in reversed(lines):
+            if any(ln.startswith(k) or f"{k}:" in ln for k in keywords):
+                return ln[:240]
+        return tail_line
+
+    if exit_code in (-9, 137):
+        stage = "runtime_exception"
+        error_class = "OutOfMemoryOrKilled"
+        suggestion = (
+            "远程节点子进程被 SIGKILL(-9/137) 强杀，通常是内存耗尽触发内核 OOM 或触及 systemd MemoryMax，"
+            "请检查节点可用内存、开启 Swap 或降低浏览器并发负载"
+        )
+        message = (
+            f"子进程 exit={exit_code}（疑似 OOM 内存不足被强杀）且未输出 __RUN_RESULT__，"
+            f"stderr 尾部: {tail_line or '(空)'} —— {suggestion}"
+        )
+    elif "ModuleNotFoundError" in stderr_full or "ImportError" in stderr_full:
+        is_mnf = "ModuleNotFoundError" in stderr_full
+        stage = "dependency_install"
+        error_class = "ModuleNotFoundError" if is_mnf else "ImportError"
+        matched = _find_line(("ModuleNotFoundError", "ImportError"))
+        suggestion = "远程节点缺少脚本所需的 Python 依赖包，请在节点运行环境中按 requirements.txt 安装对应包"
+        message = (
+            f"子进程 exit={exit_code} 且未输出 __RUN_RESULT__，缺少依赖: {matched} —— {suggestion}"
+        )
+    elif "IndentationError" in stderr_full or "SyntaxError" in stderr_full:
+        is_indent = "IndentationError" in stderr_full
+        stage = "script_load"
+        error_class = "IndentationError" if is_indent else "SyntaxError"
+        matched = _find_line(("IndentationError", "SyntaxError"))
+        suggestion = "脚本存在语法或缩进错误，请修复后重新同步至远程节点"
+        message = (
+            f"子进程 exit={exit_code} 且未输出 __RUN_RESULT__，语法错误: {matched} —— {suggestion}"
+        )
+    else:
+        stage = "runtime_exception"
+        error_class = "NoResultMarker"
+        suggestion = "子进程未输出协议结果即崩溃退出，请结合 stderr 日志排查远程节点运行环境"
+        message = (
+            f"子进程 exit={exit_code} 且未输出 __RUN_RESULT__,"
+            f"stderr 尾部: {stderr_full[-200:] if stderr_full else '(空)'}"
+        )
+
+    data: dict[str, Any] = {
+        "stage": stage,
+        "error_class": error_class,
+        "exit_code": exit_code,
+        "suggestion": suggestion,
+    }
+    if stderr_tail:
+        data["traceback_tail"] = stderr_tail
+    return message[:512], data
 
 # ============================================================
 # 全局停止标志(SIGTERM 触发)
@@ -287,17 +426,24 @@ class Agent:
         if not self._sanity_check():
             return 1
 
+        # 启动期执行一次本地超期日志与临时产物清理
+        try:
+            self._cleanup_local_artifacts()
+        except Exception as exc:
+            self.logger.warning(f"启动期本地产物清理失败(忽略): {exc}")
+
         # 启动心跳线程
         self._start_heartbeat()
 
         # 启动时报告本地 inventory(让主面板的 nodes.deployed_scripts 与现实对齐)
         try:
             self._post_inventory_report(acked_sync=[], acked_delete=[])
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.logger.warning(f"启动 inventory-report 失败(忽略): {exc}")
 
         # 主 poll 循环
         last_inventory_report_at = time.monotonic()
+        last_artifact_cleanup_at = time.monotonic()
         try:
             while not _stop_event.is_set():
                 # Drain durable receipts before accepting more business work.
@@ -338,7 +484,7 @@ class Agent:
                     )
                     self._wait_with_backoff()
                     continue
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     self.logger.exception(f"poll 未知异常: {exc}")
                     self._wait_with_backoff()
                     continue
@@ -349,7 +495,7 @@ class Agent:
                 ):
                     try:
                         self._handle_pending_actions(pending_actions)
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         self.logger.exception(
                             f"处理 pending_actions 未捕获异常: {exc}"
                         )
@@ -360,7 +506,7 @@ class Agent:
                     self._poll_retry_sec = POLL_RETRY_BASE_SEC
                     try:
                         self._execute(task)
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         # execute 内部已 try/catch + post_result,这里是最后兜底
                         self.logger.exception(
                             f"execute 未捕获异常 run_id={task.get('run_id')}: {exc}"
@@ -380,10 +526,21 @@ class Agent:
                             acked_sync=[], acked_delete=[]
                         )
                         last_inventory_report_at = time.monotonic()
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         self.logger.debug(
                             f"周期 inventory-report 失败(忽略): {exc}"
                         )
+
+                # 每 6 小时巡检清理本地过期日志、截图与残留临时目录
+                if (
+                    time.monotonic() - last_artifact_cleanup_at
+                    >= ARTIFACT_CLEANUP_INTERVAL_SEC
+                ):
+                    try:
+                        self._cleanup_local_artifacts()
+                    except Exception as exc:
+                        self.logger.warning(f"周期清理本地产物失败(忽略): {exc}")
+                    last_artifact_cleanup_at = time.monotonic()
 
         except KeyboardInterrupt:
             self.logger.info("被 Ctrl-C 中断,退出")
@@ -474,7 +631,7 @@ class Agent:
                     f"✗ heartbeat HTTP {r.status_code}: {r.text[:200]}"
                 )
                 ok = False
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.logger.error(f"✗ heartbeat 测试失败: {exc}")
             ok = False
 
@@ -504,7 +661,7 @@ class Agent:
                     self.logger.debug(f"heartbeat HTTP {r.status_code}")
                     return False
                 return True
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.logger.debug(f"heartbeat 失败: {exc}")
                 return False
 
@@ -599,7 +756,7 @@ class Agent:
                     f" {exc.response.text[:200]}"
                 )
             return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.logger.warning(
                 f"拉 manifest 网络错误 slug={script_slug}: {exc}"
             )
@@ -616,10 +773,8 @@ class Agent:
         # 步 2: 比对本地 marker
         local_sha = ""
         if marker_path.is_file():
-            try:
+            with contextlib.suppress(OSError):
                 local_sha = marker_path.read_text(encoding="utf-8").strip()
-            except OSError:
-                pass
 
         if local_sha == remote_sha and (script_dir / "main.py").is_file():
             self.logger.debug(
@@ -639,7 +794,7 @@ class Agent:
             )
             r.raise_for_status()
             bundle_bytes = r.content
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.logger.error(f"拉取 bundle 失败 slug={script_slug}: {exc}")
             return
 
@@ -668,13 +823,19 @@ class Agent:
         try:
             with zipfile.ZipFile(io.BytesIO(bundle_bytes), "r") as zf:
                 # 安全校验
-                for info in zf.infolist():
+                infos = zf.infolist()
+                if len(infos) > BUNDLE_MAX_ENTRIES:
+                    raise RuntimeError(
+                        f"bundle 条目数 {len(infos)} > 上限 {BUNDLE_MAX_ENTRIES}"
+                    )
+                total_uncompressed = 0
+                for info in infos:
                     name = info.filename
                     if name.endswith("/"):
                         continue
                     # Zip slip 防御:绝对路径 / .. / 反斜杠
                     normalized = name.replace("\\", "/")
-                    if normalized.startswith("/"):
+                    if normalized.startswith("/") or ":" in normalized.split("/")[0]:
                         raise RuntimeError(
                             f"bundle 含绝对路径条目: {name!r}"
                         )
@@ -687,6 +848,12 @@ class Agent:
                             f"bundle 单文件 {name!r} {info.file_size} > 上限"
                             f" {BUNDLE_FILE_MAX_BYTES}"
                         )
+                    total_uncompressed += info.file_size
+                    if total_uncompressed > BUNDLE_TOTAL_MAX_BYTES:
+                        raise RuntimeError(
+                            f"bundle 解压后总大小 {total_uncompressed} > 上限"
+                            f" {BUNDLE_TOTAL_MAX_BYTES}"
+                        )
 
                 # 解压
                 for info in zf.infolist():
@@ -697,10 +864,10 @@ class Agent:
                     # 双保险:resolve 后必须在 tmp_dir 下
                     try:
                         target.resolve().relative_to(tmp_dir.resolve())
-                    except ValueError:
+                    except ValueError as err:
                         raise RuntimeError(
                             f"解压逃出 tmp_dir: {target}"
-                        )
+                        ) from err
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(info, "r") as src, open(target, "wb") as dst:
                         shutil.copyfileobj(src, dst, length=64 * 1024)
@@ -779,10 +946,8 @@ class Agent:
         except Exception:
             # 清 tmp(只清没被 rename 走的情况)
             if tmp_dir.exists():
-                try:
+                with contextlib.suppress(OSError):
                     shutil.rmtree(tmp_dir, ignore_errors=True)
-                except OSError:
-                    pass
             raise
 
     # ----------------------------------------------------------
@@ -815,7 +980,7 @@ class Agent:
             try:
                 self._ensure_script_synced(slug)
                 acked_sync.append(slug)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.logger.error(f"推送同步失败 slug={slug}: {exc}")
 
         for slug in delete_slugs:
@@ -836,7 +1001,7 @@ class Agent:
                 acked_sync=acked_sync,
                 acked_delete=acked_delete,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.logger.warning(
                 f"inventory-report 失败(ack 未送达,下轮 poll 会重收): {exc}"
             )
@@ -859,18 +1024,16 @@ class Agent:
             marker = entry / BUNDLE_MARKER_FILE
             sha = ""
             if marker.is_file():
-                try:
+                with contextlib.suppress(OSError):
                     sha = marker.read_text(encoding="utf-8").strip()
-                except OSError:
-                    pass
             # main.py 的 mtime 当 deployed_at(若无 marker)
             main_py = entry / "main.py"
             if main_py.is_file():
                 deployed_at = (
                     main_py.stat().st_mtime if not sha else marker.stat().st_mtime
                 )
-                from datetime import datetime as _dt, timezone as _tz
-                iso = _dt.fromtimestamp(deployed_at, tz=_tz.utc).isoformat()
+                from datetime import datetime as _dt
+                iso = _dt.fromtimestamp(deployed_at, tz=UTC).isoformat()
                 out[slug] = {"sha256": sha, "deployed_at": iso}
         return out
 
@@ -905,9 +1068,91 @@ class Agent:
                 f"acked_delete={acked_delete} "
                 f"remaining={after}"
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
+
+    # ----------------------------------------------------------
+    # 本地过期日志、失败截图与残留临时目录自动清理
+    # ----------------------------------------------------------
+    def _cleanup_local_artifacts(self) -> dict[str, int]:
+        """清理远程节点本地过期轮转日志、超期/超量失败截图与残留同步临时目录。"""
+        now_ts = time.time()
+        retention_days = max(1, int(getattr(self.config, "log_retention_days", 30) or 30))
+        log_cutoff = now_ts - retention_days * 86400
+        screenshot_cutoff = now_ts - CF_ERROR_RETENTION_DAYS * 86400
+        tmp_cutoff = now_ts - STALE_TMP_DIR_AGE_SEC
+
+        stats = {
+            "logs_deleted": 0,
+            "screenshots_deleted": 0,
+            "tmp_dirs_deleted": 0,
+        }
+
+        # 1) 清理 log_dir 下超期归档日志（严格保护活跃 agent.log 与 error.log）
+        log_dir = getattr(self.config, "log_dir", None)
+        if log_dir and Path(log_dir).is_dir():
+            for entry in list(Path(log_dir).iterdir()):
+                if entry.name in {"agent.log", "error.log"} or not entry.is_file():
+                    continue
+                if not any(
+                    fnmatch.fnmatch(entry.name, pat)
+                    for pat in ("*.log.*", "*.gz", "*.zip", "*.old", "*.bak")
+                ):
+                    continue
+                try:
+                    if entry.stat().st_mtime < log_cutoff:
+                        entry.unlink(missing_ok=True)
+                        stats["logs_deleted"] += 1
+                except OSError:
+                    continue
+
+        # 2) 清理 data_dir/instance-*/ 下超 14 天或单实例超出最近 15 张的 cf_error_* 截图
+        if self.config.data_dir.is_dir():
+            for inst_dir in list(self.config.data_dir.iterdir()):
+                if not inst_dir.is_dir() or not inst_dir.name.startswith("instance-"):
+                    continue
+                remaining: list[tuple[float, Path]] = []
+                for shot in list(inst_dir.glob("cf_error_*")):
+                    if not shot.is_file():
+                        continue
+                    try:
+                        mtime = shot.stat().st_mtime
+                    except OSError:
+                        continue
+                    if mtime < screenshot_cutoff:
+                        try:
+                            shot.unlink(missing_ok=True)
+                            stats["screenshots_deleted"] += 1
+                        except OSError:
+                            pass
+                    else:
+                        remaining.append((mtime, shot))
+                remaining.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
+                for _, excess_shot in remaining[MAX_CF_ERROR_SCREENSHOTS:]:
+                    try:
+                        excess_shot.unlink(missing_ok=True)
+                        stats["screenshots_deleted"] += 1
+                    except OSError:
+                        pass
+
+        # 3) 清理 scripts_dir 下超 1 小时的 .tmp-* / .backup-* 同步残留目录
+        if self.config.scripts_dir.is_dir():
+            for entry in list(self.config.scripts_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                if not (entry.name.startswith(".tmp-") or entry.name.startswith(".backup-")):
+                    continue
+                try:
+                    if entry.stat().st_mtime < tmp_cutoff:
+                        shutil.rmtree(entry, ignore_errors=True)
+                        stats["tmp_dirs_deleted"] += 1
+                except OSError:
+                    continue
+
+        if any(stats.values()):
+            self.logger.info(f"本地产物自动清理完成: {stats}")
+        return stats
     # ----------------------------------------------------------
     # 执行 task
     # ----------------------------------------------------------
@@ -926,7 +1171,7 @@ class Agent:
         # 失败时不抛(只 log),让下面 main.py 检查兜底报错
         try:
             self._ensure_script_synced(script_slug)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.logger.error(
                 f"脚本同步 raised(本次跳过同步,试用本地版本) "
                 f"slug={script_slug}: {exc}"
@@ -1131,7 +1376,12 @@ class Agent:
             status_str = "timeout"
             success = False
             message = f"超时 {timeout_sec}s,子进程被强杀"
-            data = {"error_class": "TimeoutExpired", "timeout_sec": timeout_sec}
+            data = {
+                "stage": "timeout",
+                "error_class": "TimeoutExpired",
+                "timeout_sec": timeout_sec,
+                "suggestion": f"脚本执行超过 {timeout_sec}s 被强制终止，请检查目标站点网络延迟或调大实例超时时间",
+            }
         elif result_payload is not None:
             success = bool(result_payload.get("success", False))
             status_str = "success" if success else "failure"
@@ -1140,18 +1390,18 @@ class Agent:
         elif exit_code != 0:
             success = False
             status_str = "error"
-            message = (
-                f"子进程 exit={exit_code} 且未输出 __RUN_RESULT__,"
-                f"stderr 尾部: {stderr_full[-200:] if stderr_full else '(空)'}"
-            )
-            data = {"error_class": "NoResultMarker", "exit_code": exit_code}
+            message, data = _diagnose_subprocess_crash(exit_code, stderr_full)
         else:
             # exit=0 但没 RUN_RESULT 也算异常
             success = False
             status_str = "error"
             message = "子进程 exit=0 但未输出 __RUN_RESULT__"
-            data = {"error_class": "NoResultMarker", "exit_code": 0}
-
+            data = {
+                "stage": "runtime_exception",
+                "error_class": "NoResultMarker",
+                "exit_code": 0,
+                "suggestion": "子进程退出码为 0 但未输出协议结果帧，请确认脚本未直接调用 os._exit(0)",
+            }
         # truncate stdout/stderr(主面板限 256 KiB,我们这里也截一下避免大 payload)
         stdout_truncated = stdout_lines.truncated
         stderr_truncated = stderr_lines.truncated
@@ -1166,10 +1416,16 @@ class Agent:
             )
             stderr_truncated = True
 
-        self.logger.info(
-            f"◀ run {run_id} 结束 status={status_str} exit={exit_code} "
-            f"duration={duration_ms}ms msg={message[:80]!r}"
-        )
+        if status_str not in ("success", "cancelled"):
+            self.logger.error(
+                f"◀ run {run_id} 失败 instance={instance_id} script={script_slug} "
+                f"status={status_str} exit={exit_code} duration={duration_ms}ms msg={message!r}"
+            )
+        else:
+            self.logger.info(
+                f"◀ run {run_id} 结束 status={status_str} exit={exit_code} "
+                f"duration={duration_ms}ms msg={message[:80]!r}"
+            )
 
         self._post_result(
             run_id,
@@ -1208,7 +1464,7 @@ class Agent:
                 json={"stream": stream, "lines": list(lines), "seq": seq},
                 timeout=3,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.logger.debug(
                 f"post_stdout 失败(忽略,终态会带完整 stdout): {exc}"
             )
@@ -1311,7 +1567,7 @@ def _collect_node_metadata() -> dict[str, Any]:
 
         meta["os"] = platform.platform()
         meta["hostname"] = platform.node()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return meta
 
@@ -1515,7 +1771,7 @@ def _collect_node_metrics() -> dict[str, Any]:
         global _metric_collection_failed
         try:
             return collector()
-        except Exception:  # noqa: BLE001
+        except Exception:
             _metric_collection_failed = True
             return fallback
 
@@ -1554,7 +1810,7 @@ def _collect_node_metrics() -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="signin-agent",
-        description="签到管家远程节点 agent(v1.0.0,Pull + Long Polling)",
+        description=f"签到管家远程节点 agent(v{AGENT_VERSION},Pull + Long Polling)",
     )
     parser.add_argument(
         "--config",
@@ -1565,6 +1821,7 @@ def main() -> int:
     parser.add_argument("--token", help="覆盖 node_token")
     parser.add_argument("--scripts-dir", help="覆盖 scripts_dir")
     parser.add_argument("--python", help="覆盖 python_bin")
+    parser.add_argument("--log-dir", help="覆盖日志落盘目录(默认 /var/log/signin-agent)")
     parser.add_argument(
         "--log-level",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -1597,15 +1854,12 @@ def main() -> int:
             node_token=args.token,
             scripts_dir=Path(args.scripts_dir or "/opt/signin-agent/scripts"),
             python_bin=args.python or "/usr/bin/python3",
+            log_dir=Path(args.log_dir or "/var/log/signin-agent"),
         )
     config.merge_args(args)
 
-    # 日志
-    logging.basicConfig(
-        level=config.log_level,
-        format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    # 日志初始化（stderr + agent.log + 独立 error.log）
+    configure_agent_logging(config)
 
     # 信号处理
     signal.signal(signal.SIGTERM, _on_signal)

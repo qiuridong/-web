@@ -1,6 +1,7 @@
 """脚本货架 FastAPI 应用入口。"""
 from __future__ import annotations
 
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -17,13 +18,68 @@ from app.middleware.body_limit import BodyLimitMiddleware
 
 settings = get_settings()
 
+_CONSOLE_FORMAT = (
+    "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
+    "<level>{level: <8}</level> | "
+    "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - "
+    "<level>{message}</level>"
+)
+
+_FILE_FORMAT = (
+    "{time:YYYY-MM-DD HH:mm:ss.SSS} | "
+    "{level: <8} | "
+    "{name}:{function}:{line} | "
+    "{message}"
+)
+
+
+def configure_logging(level: str = "INFO", *, logs_dir: Path | None = None) -> None:
+    """配置脚本货架双文件滚动日志（app.log 全量 + error.log 错误独立落盘）。"""
+    logger.remove()
+    logger.add(
+        sys.stderr,
+        level=level.upper(),
+        format=_CONSOLE_FORMAT,
+        colorize=True,
+        backtrace=False,
+        diagnose=False,
+    )
+    if logs_dir is not None:
+        logs_dir = Path(logs_dir)
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        logger.add(
+            logs_dir / "app.log",
+            level="DEBUG",
+            format=_FILE_FORMAT,
+            rotation="20 MB",
+            retention="30 days",
+            compression="zip",
+            encoding="utf-8",
+            enqueue=True,
+        )
+        logger.add(
+            logs_dir / "error.log",
+            level="ERROR",
+            format=_FILE_FORMAT,
+            rotation="20 MB",
+            retention="30 days",
+            compression="zip",
+            encoding="utf-8",
+            backtrace=True,
+            diagnose=True,
+            enqueue=True,
+        )
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # 1. 确保运行时目录存在
+    # 1. 确保运行时目录存在并挂载双文件滚动日志
     for d in (settings.app_data_dir, settings.scripts_dir, settings.logs_dir):
         Path(d).mkdir(parents=True, exist_ok=True)
-
+    configure_logging(
+        level=getattr(settings, "log_level", "INFO"),
+        logs_dir=Path(settings.logs_dir),
+    )
     # 2. 建表（幂等；正式部署也可用 alembic，create_all 只建缺失表）
     from app.db import models  # noqa: F401 — 触发全部 model 注册
     from app.db.base import Base
@@ -50,7 +106,7 @@ async def lifespan(_app: FastAPI):
         count = seed_initial_scripts()
         if count:
             logger.info("种子导入 {} 个脚本", count)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("种子导入跳过: {}", exc)
 
     # 4. 已知脚本默认归类（种子入库后，仅对仍未分类的设；用户改过的不动）
@@ -92,9 +148,10 @@ def create_app() -> FastAPI:
     app.add_middleware(BodyLimitMiddleware)
 
     @app.exception_handler(AppException)
-    async def _handle_app_exception(_request: Request, exc: AppException) -> JSONResponse:
+    async def _handle_app_exception(request: Request, exc: AppException) -> JSONResponse:
+        if exc.status_code >= 500:
+            logger.error("脚本货架内部异常 path={} status={} err={}", request.url.path, exc.status_code, exc.message)
         return JSONResponse(status_code=exc.status_code, content={"error": exc.to_dict()})
-
     @app.get("/health", tags=["meta"])
     def health() -> dict:
         return {"status": "ok", "app": settings.app_name}

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request, status
@@ -32,7 +32,8 @@ from app.schemas.run import (
     RunListItem,
     RunListResponse,
 )
-from app.services import run_service
+from app.services import run_service, settings_service
+from app.tasks.cleanup_runs import cleanup_disk_logs_and_artifacts
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -47,11 +48,7 @@ def _run_to_detail(run: Any) -> RunDetail:
     if raw:
         try:
             decoded = json.loads(raw)
-            if isinstance(decoded, dict):
-                result_data = decoded
-            else:
-                # 不是 dict 时塞到 "value" 键里(防御性)
-                result_data = {"value": decoded}
+            result_data = decoded if isinstance(decoded, dict) else {"value": decoded}
         except json.JSONDecodeError as exc:  # pragma: no cover
             logger.warning(
                 "result_data_json 解析失败 run_id={} err={}", run.id, exc
@@ -191,6 +188,21 @@ def cleanup(
         keep_days=payload.keep_days,
     )
     db.commit()
+
+    if payload.keep_days is not None and payload.keep_days >= 1:
+        disk_retention_days = payload.keep_days
+    elif payload.before is not None:
+        before_utc = (
+            payload.before
+            if payload.before.tzinfo is not None
+            else payload.before.replace(tzinfo=UTC)
+        )
+        elapsed_days = int((datetime.now(UTC) - before_utc).total_seconds() // 86400)
+        disk_retention_days = max(1, elapsed_days)
+    else:
+        disk_retention_days = int(settings_service.get(db, "retention_days", 30) or 30)
+
+    cleanup_disk_logs_and_artifacts(disk_retention_days)
     return RunCleanupResponse(deleted=deleted)
 
 
@@ -261,14 +273,14 @@ async def logs_stream(
     # 3) 尝试拿 6A 的 LogBroker.channel(若已就绪)
     channel = None
     try:
-        from app.runner.log_broker import get_log_broker  # noqa: PLC0415
+        from app.runner.log_broker import get_log_broker
 
         broker = get_log_broker()
         # 用 get_or_create 拿,这样即便 executor 还没 publish 也能订阅(等推送)
         channel = broker.get_or_create(run_id)
     except ImportError:
         logger.debug("log_broker 模块未就绪,SSE 降级 run_id={}", run_id)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.debug("log_broker 取 channel 失败,降级 run_id={} err={}", run_id, exc)
 
     is_terminal = initial_status in run_service.RUN_STATUS_TERMINAL

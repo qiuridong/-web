@@ -25,6 +25,7 @@ v1.1.0 维护修复:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -273,10 +274,8 @@ def _parse_sign_result(html: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     m = RE_GAIN_BONUS.search(html)
     if m:
-        try:
+        with contextlib.suppress(ValueError):
             out["bonus_gained"] = float(m.group(1))
-        except ValueError:
-            pass
     m = RE_TOTAL_TIMES.search(html)
     if m:
         out["total_times"] = int(m.group(1))
@@ -375,6 +374,34 @@ def fetch_attendance(
     return r.text
 
 
+
+def _classify_ptfans_error(exc: PTFansError, default_stage: str) -> dict[str, Any]:
+    """将 PTFansError 转换为统一的结构化诊断信息（stage / error_class / suggestion）。"""
+    error_class = type(exc).__name__
+    if isinstance(exc, CookieMissingError):
+        return {
+            "stage": "config_check",
+            "error_class": error_class,
+            "suggestion": "请重新登录 ptfans.cc，在浏览器 DevTools → Application → Cookies 中复制包含 c_secure_pass 的完整 ASCII Cookie",
+        }
+    if isinstance(exc, CloudflareBlockError):
+        return {
+            "stage": "cf_bypass",
+            "error_class": error_class,
+            "suggestion": "请求触发 Cloudflare 质询拦截，请保持 User-Agent 与抓包浏览器一致、补充 cf_clearance Cookie 或切换干净节点 IP",
+        }
+    if isinstance(exc, NotLoggedInError):
+        return {
+            "stage": "login",
+            "error_class": error_class,
+            "suggestion": "登录 Cookie 已过期或失效，请重新登录 ptfans.cc 并更新实例配置中的 c_secure_pass Cookie",
+        }
+    return {
+        "stage": default_stage,
+        "error_class": error_class,
+        "suggestion": "目标站点返回异常状态，请检查站点是否处于维护期、Cookie 是否有效或节点网络状况",
+    }
+
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
@@ -395,14 +422,17 @@ def run(config: dict, context: Any) -> RunResult:
         _validate_cookie(cookie)
     except CookieMissingError as e:
         logger.error(f"Cookie 校验失败: {e}")
-        return RunResult(success=False, message=str(e))
+        return RunResult(
+            success=False,
+            message=str(e),
+            data=_classify_ptfans_error(e, "config_check"),
+        )
 
-    # 2) 随机延迟(manual 跳过延迟;scheduled 按 timeout_sec 兜底 cap)
+    # 2) 随机延迟(manual / test 跳过延迟;scheduled 按 timeout_sec 兜底 cap)
     trigger_type = str(getattr(context, "trigger_type", "scheduled") or "scheduled")
-    if trigger_type == "manual" and delay > 0:
-        logger.info(f"trigger_type=manual → 跳过 random_delay({delay}s)立即开始")
+    if trigger_type in ("manual", "test") and delay > 0:
+        logger.info(f"trigger_type={trigger_type} → 跳过 random_delay({delay}s)立即开始")
         delay = 0
-
     instance_timeout = int(getattr(context, "timeout_sec", None) or 0)
     deadline = (time.monotonic() + instance_timeout - 10) if instance_timeout > 20 else None
     if instance_timeout > 0 and delay > instance_timeout - 60:
@@ -440,6 +470,7 @@ def run(config: dict, context: Any) -> RunResult:
     raw_timeout = int(getattr(context, "timeout_sec", None) or 30)
     http_timeout = max(15, min(max(15, raw_timeout - 10), 60))
 
+    current_stage = "check_status"
     try:
         with httpx.Client(
             headers=headers,
@@ -497,6 +528,7 @@ def run(config: dict, context: Any) -> RunResult:
                 logger.info("首页显示今日未签到,继续访问 attendance.php")
 
             # 4) 触发签到
+            current_stage = "sign_in"
             att_html = fetch_attendance(client, logger, deadline=deadline)
             att_user_info = _parse_user_info(att_html)
             sign_result = _parse_sign_result(att_html)
@@ -575,7 +607,12 @@ def run(config: dict, context: Any) -> RunResult:
                 return RunResult(
                     success=False,
                     message=f"签到失败: {detail}",
-                    data={"html_excerpt": att_html[:500]},
+                    data={
+                        "stage": "sign_in",
+                        "error_class": "SignFailedError",
+                        "suggestion": "站点页面返回「签到失败」提示，请查看消息详情或人工访问 attendance.php 确认账号状态",
+                        "html_excerpt": att_html[:500],
+                    },
                 )
 
             # 4e) 兜底
@@ -585,17 +622,36 @@ def run(config: dict, context: Any) -> RunResult:
                     "签到接口响应未识别(无成功/失败 H2,无已签到字样)。"
                     "可能页面改版或被风控,请人工访问 attendance.php 确认。"
                 ),
-                data={"html_excerpt": att_html[:500]},
+                data={
+                    "stage": "parse_response",
+                    "error_class": "UnrecognizedResponseError",
+                    "suggestion": "签到页 HTML 结构未能识别（可能站点改版或返回风控页），请人工访问 attendance.php 核对页面内容",
+                    "html_excerpt": att_html[:500],
+                },
             )
 
     except PTFansError as e:
         logger.error(f"业务错误: {e}")
-        return RunResult(success=False, message=str(e))
+        return RunResult(
+            success=False,
+            message=str(e),
+            data=_classify_ptfans_error(e, current_stage),
+        )
     except httpx.HTTPError as e:
         logger.error(f"网络错误: {type(e).__name__}: {e}")
+        is_timeout = isinstance(e, httpx.TimeoutException)
         return RunResult(
             success=False,
             message=f"网络错误({type(e).__name__}): {e}",
+            data={
+                "stage": "timeout" if is_timeout else current_stage,
+                "error_class": type(e).__name__,
+                "suggestion": (
+                    "请求 ptfans.cc 超时，请检查节点网络连通性、代理设置或适当调大实例超时时间"
+                    if is_timeout
+                    else "网络连接异常，请检查 ptfans.cc 是否可访问、DNS 解析及代理配置"
+                ),
+            },
         )
 
 

@@ -1046,3 +1046,103 @@ def test_no_call_to_undefined_private_helper():
             ):
                 missing.add(node.func.id)
         assert not missing, f"{main_py.name} 调用了未定义的私有函数: {sorted(missing)}"
+
+
+# ---- v1.10.0: 根治持久化会话停在首页找不到 .login-bouns 及弹窗动态加载/原生 XHR 保底 ----
+
+def test_v110_reuse_session_navigates_to_user_page_instead_of_staying_on_home(monkeypatch):
+    """复现 2026-12-04~12-11 连续 8 天生产故障:首页含 data-dailyid='75' 但无 .login-bouns,必须导航到 /user/。"""
+    jm = load_jm_module()
+    monkeypatch.setattr(jm.time, "sleep", lambda _s: None)
+
+    class SessionReuseDriver:
+        def __init__(self):
+            self.current_url = jm.HOME_URL
+            self.navigated: list[str] = []
+
+        @property
+        def page_source(self):
+            if "/user" in self.current_url:
+                return '<html><body><a data-dailyid="75">簽到</a><div id="bouns-popup"><button class="login-bouns">立即簽到</button></div>' + ("u" * 6000) + "</body></html>"
+            # 模拟真实首页:含 data-dailyid="75",但初始 DOM 不含 .login-bouns
+            return '<html><body><a data-dailyid="75">每日簽到</a>' + ("h" * 540000) + "</body></html>"
+
+        @property
+        def title(self):
+            return "禁漫天堂"
+
+        def get_cookies(self):
+            return [{"name": "remember", "value": "tok"}, {"name": "cf_clearance", "value": "cf"}]
+
+        def default_get(self, url):
+            self.navigated.append(url)
+            self.current_url = url
+
+    drv = SessionReuseDriver()
+    daily_id = jm._try_reuse_existing_session(drv, logging.getLogger("t"))
+    assert daily_id == "75"
+    assert jm.USER_URL in drv.navigated
+    assert drv.current_url == jm.USER_URL
+
+
+def test_v110_genuine_sign_preserves_popup_and_supports_native_xhr_fallback(monkeypatch):
+    """当首页保底页面无 .login-bouns 时,不误锁 #bouns-popup,先试点击 [data-dailyid],再走真浏览器同源原生 XHR 保底。"""
+    jm = load_jm_module()
+    monkeypatch.setattr(jm.time, "sleep", lambda _s: None)
+    preserve_args: list[object] = []
+
+    orig_dismiss = jm._dismiss_overlays
+
+    def spy_dismiss(driver, logger, preserve_selector=None):
+        preserve_args.append(preserve_selector)
+        return orig_dismiss(driver, logger, preserve_selector=preserve_selector)
+
+    monkeypatch.setattr(jm, "_dismiss_overlays", spy_dismiss)
+
+    class HomeFallbackDriver:
+        current_url = jm.HOME_URL
+        title = "禁漫天堂"
+        page_source = "<html>" + ("x" * 10000) + "</html>"
+
+        def find_elements(self, _by, _sel):
+            return []
+
+        def find_element(self, _by, sel):
+            raise LookupError(f"Element not found: {sel}")
+
+        def execute_script(self, script, *args):
+            if "new XMLHttpRequest()" in script:
+                return {"ok": True, "status": 200, "body": '{"msg":"您已經完成每日簽到,獲得 [JCoin:30]"}'}
+            return None
+
+    res = jm._genuine_sign(HomeFallbackDriver(), "75", logging.getLogger("t"), recheck_url=jm.HOME_URL)
+    assert res["category"] == "signed_now"
+    assert res["via_fallback"] == "native_xhr"
+    # 任何一次浮层清理都必须保护 #bouns-popup,不得出现 preserve_selector=None
+    assert all(p == jm.SEL_SIGN_POPUP for p in preserve_args)
+
+
+def test_v110_error_screenshots_rolling_cleanup_and_structured_diag(tmp_path):
+    """故障截图自动按上限 15 张滚动清理,且异常 to_data() 自动携带 stage 与 suggestion。"""
+    jm = load_jm_module()
+    from types import SimpleNamespace
+
+    for i in range(18):
+        p = tmp_path / f"cf_error_{1000 + i}.png"
+        p.write_bytes(b"png")
+
+    class FakeShotDriver:
+        def save_screenshot(self, path):
+            Path(path).write_bytes(b"new-png")
+
+    ctx = SimpleNamespace(data_dir=str(tmp_path))
+    saved_name = jm._try_save_error_screenshot(FakeShotDriver(), ctx, logging.getLogger("t"), prefix="sign_error")
+    assert saved_name is not None and saved_name.startswith("sign_error_")
+    remaining = [*tmp_path.glob("cf_error_*.png"), *tmp_path.glob("sign_error_*.png")]
+    assert len(remaining) <= jm.SCREENSHOT_MAX_COUNT
+
+    err = jm.JmSignEndpointError("点击签到按钮失败")
+    diag = err.to_data()
+    assert diag["error_class"] == "JmSignEndpointError"
+    assert diag["stage"] == "click_sign"
+    assert isinstance(diag["suggestion"], str) and len(diag["suggestion"]) > 5
