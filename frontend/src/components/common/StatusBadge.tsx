@@ -13,20 +13,10 @@
  *   - badge 形态用 outline 风浅底,与卡片融合不抢色;dot 自己上色,文字偏深用 foreground
  *   - 全部尺寸 size-2(8px)圆点,与设计稿一致
  */
+import type { InstanceBadgeStatus } from '@/lib/instance-state';
 import { cn } from '@/lib/utils';
 
-export type Status =
-  | 'success'
-  | 'failure'
-  | 'error'
-  | 'timeout'
-  | 'cancelled'
-  | 'running'
-  | 'pending'
-  | 'disabled'
-  | 'never_run'  // 新建实例,从未运行过(待首次触发)
-  | 'unknown';
-
+export type Status = InstanceBadgeStatus;
 export interface StatusBadgeProps {
   status: Status;
   /** 自定义文字(覆盖默认中文标签) */

@@ -28,7 +28,6 @@ from fastapi import APIRouter, Query, Response, status
 
 from app.core.crypto import get_cipher
 from app.deps import CurrentUser, DBSession
-from app.notifications import apprise_client as _apprise_mod
 from app.schemas.notification import (
     ChannelCreateRequest,
     ChannelListItem,
@@ -148,9 +147,6 @@ def delete_channel(
     """🔒 级联删除其所有规则。"""
     notification_service.delete_channel(db, channel_id)
     db.commit()
-    # 清池缓存(同步)
-    pool = _apprise_mod.get_pool()
-    pool._cache.pop(channel_id, None)  # noqa: SLF001
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
 
@@ -172,14 +168,12 @@ async def test_channel(
     无论成功失败,``last_test_at`` / ``last_test_ok`` 都会更新。
     """
     cipher = get_cipher()
-    pool = _apprise_mod.get_pool()
     ok, latency_ms, err = await notification_service.test_channel(
         db,
         channel_id,
         title=payload.title,
         body=payload.body,
         cipher=cipher,
-        pool=pool,
     )
     db.commit()
     return ChannelTestResponse(ok=ok, latency_ms=latency_ms, error=err)

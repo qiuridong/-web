@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db.session import get_db
+from app.scheduler.registry import get_app_scheduler
 
 if TYPE_CHECKING:
     from app.scheduler.engine import SchedulerService
@@ -124,9 +125,6 @@ def get_scheduler_service() -> "SchedulerService":
 
     从 ``app.state.scheduler`` 不可达时回退到 module 级单例。
     """
-    # 尝试通过 module 内全局拿(由 main.py lifespan 设置)
-    from app.main import get_app_scheduler  # noqa: PLC0415
-
     return get_app_scheduler()
 
 

@@ -173,21 +173,7 @@ def enable(
     script_service.enable_script(db, slug, scheduler)
     db.commit()
     # audit High #4:遍历该 script 旗下 instance,回写 next_run_at
-    if scheduler is not None:
-        from app.db.models.instance import Instance  # noqa: PLC0415
-        from app.db.models.script import Script  # noqa: PLC0415
-        from sqlalchemy import select as _select  # noqa: PLC0415
-        script_id = db.scalars(
-            _select(Script.id).where(Script.slug == slug)
-        ).one_or_none()
-        if script_id is not None:
-            for inst_id in db.scalars(
-                _select(Instance.id).where(Instance.script_id == script_id)
-            ).all():
-                try:
-                    scheduler.sync_next_run_at(inst_id)
-                except Exception:  # noqa: BLE001
-                    pass
+    script_service.sync_script_instances_next_run(db, slug, scheduler)
     detail = script_service.get_script_detail(db, slug)
     return ScriptDetail.model_validate(detail)
 
@@ -214,21 +200,7 @@ def disable(
     db.commit()
     # audit High #4:disable_script 内 unregister 已清 next_run_at,但 _write_*
     # 用独立 session,SQLite commit 可能 race,再补一次保险
-    if scheduler is not None:
-        from app.db.models.instance import Instance  # noqa: PLC0415
-        from app.db.models.script import Script  # noqa: PLC0415
-        from sqlalchemy import select as _select  # noqa: PLC0415
-        script_id = db.scalars(
-            _select(Script.id).where(Script.slug == slug)
-        ).one_or_none()
-        if script_id is not None:
-            for inst_id in db.scalars(
-                _select(Instance.id).where(Instance.script_id == script_id)
-            ).all():
-                try:
-                    scheduler.sync_next_run_at(inst_id)
-                except Exception:  # noqa: BLE001
-                    pass
+    script_service.sync_script_instances_next_run(db, slug, scheduler)
     detail = script_service.get_script_detail(db, slug)
     return ScriptDetail.model_validate(detail)
 
@@ -277,20 +249,6 @@ def delete(
 
     # 再可选删磁盘(MVP-5)
     if delete_files:
-        from app.config import get_settings as _get_settings  # noqa: PLC0415
-        from app.services import script_upload_service  # noqa: PLC0415
-        from app.core.exceptions import ScriptNotFound  # noqa: PLC0415
-
-        try:
-            script_upload_service.delete_script_files(
-                _get_settings().scripts_dir.resolve(), slug
-            )
-        except ScriptNotFound:
-            # 磁盘目录不存在(可能 DB 残留)— 不视为错误,DB 行已删
-            logger.info(
-                "delete_files=true 但磁盘目录已不存在 slug={}",
-                slug,
-            )
-
+        script_service.remove_script_files_if_present(get_settings().scripts_dir, slug)
     response.status_code = status.HTTP_204_NO_CONTENT
     return response

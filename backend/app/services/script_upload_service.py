@@ -402,14 +402,17 @@ def dry_run_script(
     # This synchronous service is run in a worker thread by HTTP routes. Reuse
     # production execution: allowlisted environment, bounded logs, process-group
     # termination. It still executes code; it is not a side-effect-free sandbox.
+    from app.runner.process import run_sandbox_subprocess
     from app.runner.stdio_protocol import RunContextPayload
-    from app.scheduler.executor import _run_subprocess
 
     passthrough = list(parse_manifest(script_dir / "manifest.yaml").runtime.env_passthrough or [])
-    result = asyncio.run(_run_subprocess(
-        script_dir=script_dir, config=config or {},
-        context=RunContextPayload(**fake_context), timeout_sec=timeout_sec,
-        env_passthrough=passthrough, max_log_bytes=DRY_RUN_EXCERPT_LIMIT,
+    result = asyncio.run(run_sandbox_subprocess(
+        script_dir=script_dir,
+        config=config or {},
+        context=RunContextPayload(**fake_context),
+        timeout_sec=timeout_sec,
+        env_passthrough=passthrough,
+        max_log_bytes=DRY_RUN_EXCERPT_LIMIT,
     ))
     exit_code = result["exit_code"] if result["exit_code"] is not None else -1
     timed_out = result["status"] == "timeout"

@@ -43,7 +43,7 @@ def mask_apprise_url(url: str) -> str:
         if not scheme:
             return "***"
         return f"{scheme}://***/***"
-    except Exception:  # noqa: BLE001 pragma: no cover
+    except Exception:
         return "***"
 
 
@@ -92,6 +92,10 @@ class AppriseClientPool:
         async with self._lock:
             self._cache.clear()
 
+
+    def evict_sync(self, channel_id: int) -> None:
+        """在同步上下文中安全驱逐指定渠道的缓存客户端实例（GIL 保护 dict.pop）。"""
+        self._cache.pop(channel_id, None)
     # ============================================================
     # send
     # ============================================================
@@ -99,7 +103,7 @@ class AppriseClientPool:
         self,
         *,
         channel_id: int,
-        channel_type: str,  # noqa: ARG002 — 预留扩展;v1 只有 apprise
+        channel_type: str,
         apprise_url: str,
         title: str,
         body: str,
@@ -121,7 +125,7 @@ class AppriseClientPool:
         start = time.perf_counter()
         try:
             client = await self.get(channel_id, apprise_url)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             latency = (time.perf_counter() - start) * 1000
             return False, latency, f"构造 apprise 客户端失败: {exc}"
 
@@ -134,12 +138,12 @@ class AppriseClientPool:
                 if not ok:
                     return False, "apprise.notify 返回 False(渠道未送达或被拒绝)"
                 return True, None
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return False, f"{type(exc).__name__}: {exc}"
 
         try:
             ok, err = await asyncio.to_thread(_do_send)
-        except Exception as exc:  # noqa: BLE001 pragma: no cover
+        except Exception as exc:
             ok, err = False, f"to_thread 抛出: {exc}"
 
         latency = (time.perf_counter() - start) * 1000
@@ -191,3 +195,9 @@ def reset_pool() -> None:
     """单测/重置用 — 清空单例。"""
     global _pool
     _pool = None
+
+
+def evict_channel_sync(channel_id: int) -> None:
+    """当通知渠道更新或删除后，在同步业务层驱逐对应连接池缓存。"""
+    if _pool is not None:
+        _pool.evict_sync(channel_id)

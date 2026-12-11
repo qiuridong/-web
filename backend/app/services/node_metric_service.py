@@ -41,16 +41,16 @@ from app.schemas.node_metric import (
     NodeMetricSeries,
     NodeMonitorItem,
 )
-from app.services._node_telemetry import (
-    METRIC_STALE_AFTER_SEC,
-    _aware,
-    _node_metadata,
-    _percent,
-    compute_monitor_state,
-    latest_metric_row,
-)
 from app.services.node_alert_service import active_alerts_by_node
 from app.services.node_service import is_node_online
+from app.services.node_telemetry import (
+    METRIC_STALE_AFTER_SEC,
+    clamp_percent,
+    compute_monitor_state,
+    ensure_utc_aware,
+    latest_metric_row,
+    parse_node_metadata,
+)
 
 # 相邻两点间隔超过这个值就不算速率(默认心跳 30s,给 4 倍容忍)
 MAX_RATE_GAP_SEC = 120.0
@@ -90,7 +90,7 @@ _METRIC_FIELDS = (
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
-# _aware 由 _node_telemetry 提供并在模块级导出，保持向后兼容
+_aware = ensure_utc_aware
 
 # ============================================================
 # 写
@@ -136,7 +136,7 @@ def _rate(
     """累计字节做差算 byte/s。异常一律返回 None(见模块头说明)。"""
     if cur_bytes is None or prev_bytes is None:
         return None
-    cur_ts, prev_ts = _aware(cur_ts), _aware(prev_ts)
+    cur_ts, prev_ts = ensure_utc_aware(cur_ts), ensure_utc_aware(prev_ts)
     if cur_ts is None or prev_ts is None:
         return None
     elapsed = (cur_ts - prev_ts).total_seconds()
@@ -150,7 +150,7 @@ def _rate(
     return round(delta / elapsed, 2)
 
 
-# _percent 由 _node_telemetry 提供并在模块级导出，保持向后兼容
+_percent = clamp_percent
 
 # ============================================================
 # 读 — /monitor 列表
@@ -182,7 +182,7 @@ def build_monitor_items(db: Session) -> list[NodeMonitorItem]:
         latest: NodeMetricLatest | None = None
         if latest_row is not None:
             latest = NodeMetricLatest(
-                ts=_aware(latest_row.ts) or _utcnow(),
+                ts=ensure_utc_aware(latest_row.ts) or _utcnow(),
                 cpu_percent=latest_row.cpu_percent,
                 load1=latest_row.load1,
                 load5=latest_row.load5,
@@ -212,7 +212,7 @@ def build_monitor_items(db: Session) -> list[NodeMonitorItem]:
                 tcp_count=latest_row.tcp_count,
             )
 
-        meta = _node_metadata(node)
+        meta = parse_node_metadata(node)
         telemetry = monitor_state(node, latest_row, now=now)
         if latest is not None and (
             telemetry["metric_status"] in {"stale", "pending", "unsupported"}
@@ -229,7 +229,7 @@ def build_monitor_items(db: Session) -> list[NodeMonitorItem]:
                 is_local=node.is_local,
                 enabled=node.enabled,
                 online=is_node_online(node),
-                last_seen_at=_aware(node.last_seen_at),
+                last_seen_at=ensure_utc_aware(node.last_seen_at),
                 version=node.version,
                 os=meta.get("os") if isinstance(meta.get("os"), str) else None,
                 hostname=meta.get("hostname") if isinstance(meta.get("hostname"), str) else None,
@@ -307,7 +307,7 @@ def build_metric_series(
     # 分桶
     grouped: list[list[int]] = [[] for _ in range(buckets)]
     for idx, row in enumerate(rows):
-        ts = _aware(row.ts)
+        ts = ensure_utc_aware(row.ts)
         if ts is None:
             continue
         offset = (ts - start).total_seconds()
@@ -330,10 +330,10 @@ def build_metric_series(
 
         series.cpu_percent.append(_mean(rows[i].cpu_percent for i in members))
         series.mem_percent.append(
-            _mean(_percent(rows[i].mem_used, rows[i].mem_total) for i in members)
+            _mean(clamp_percent(rows[i].mem_used, rows[i].mem_total) for i in members)
         )
         series.disk_percent.append(
-            _mean(_percent(rows[i].disk_used, rows[i].disk_total) for i in members)
+            _mean(clamp_percent(rows[i].disk_used, rows[i].disk_total) for i in members)
         )
         series.load1.append(_mean(rows[i].load1 for i in members))
         series.net_rx_rate.append(_mean(rx_rates[i] for i in members))

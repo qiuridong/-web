@@ -44,8 +44,10 @@ from app.db.models.script import Script
 from app.db.session import SessionLocal
 from app.deps import DBSession
 from app.middleware.agent_auth import AgentNode
+from app.notifications.events import safe_dispatch_run_notification
+from app.plugins.manifest import extract_runtime_env_passthrough
 from app.runner.log_broker import get_log_broker
-from app.scheduler.executor import _extract_env_passthrough
+from app.runner.process import safe_dump_result_json
 from app.scheduler.retry import compute_retry_delay, should_retry
 from app.scheduler.retry_guard import cancel_obsolete_retry, retry_obsolete_reason
 from app.schemas.node import (
@@ -244,7 +246,7 @@ def _build_task_payload(db: Session, run: Run) -> AgentTaskPayload | None:
         )
         config = {}
 
-    env_passthrough = _extract_env_passthrough(script)
+    env_passthrough = extract_runtime_env_passthrough(script.manifest_path, slug=script.slug)
 
     return AgentTaskPayload(
         run_id=run.id,
@@ -482,9 +484,7 @@ async def agent_result(
 
     # 写入 result_data（统一走体积上限安全包装，保证落库恒为合法 JSON）
     if payload.data:
-        from app.scheduler.executor import _safe_dump_json
-
-        run.result_data_json = _safe_dump_json(payload.data)
+        run.result_data_json = safe_dump_result_json(payload.data)
     db.flush()
 
     # 同步 instance 冗余字段
@@ -538,16 +538,7 @@ async def agent_result(
 
     # 触发通知(safe wrapped — 不影响 agent 路径)
     if not will_retry:
-        try:
-            from app.scheduler.executor import _dispatch_notification
-
-            await _dispatch_notification(run_id, run.status)
-        except Exception as exc:
-            logger.warning(
-                "agent.result: dispatch_notification 失败 run={} {}",
-                run_id,
-                exc,
-            )
+        await safe_dispatch_run_notification(run_id, run.status)
 
     if run.status in ("failure", "error", "timeout"):
         logger.error(

@@ -45,6 +45,7 @@ from app.db.models.instance import Instance
 from app.db.session import SessionLocal
 from app.scheduler.concurrency import get_limiter, reset_limiter
 from app.services import settings_service
+from app.scheduler.registry import get_app_scheduler
 from app.scheduler.executor import (
     execute_run,
     terminate_active_process,
@@ -680,9 +681,7 @@ async def _scheduled_job_runner(instance_id: int) -> None:
     触发后(无论执行结果)把"下次执行时间"回写到 ``instances.next_run_at``,
     确保 dashboard 始终显示真实的 next_run_at(audit High #4)。
     """
-    from app.deps import get_scheduler_service  # noqa: PLC0415
-
-    scheduler = get_scheduler_service()
+    scheduler = get_app_scheduler()
     try:
         await execute_run(
             scheduler,
@@ -697,8 +696,7 @@ async def _scheduled_job_runner(instance_id: int) -> None:
         # 触发后,APScheduler 已计算出下一次执行时间(对 cron trigger 而言)。
         # 把它写回 DB,保证 dashboard 的"下次执行"永远反映真实状态。
         try:
-            next_run = scheduler._job_next_run(_instance_job_id(instance_id))
-            _write_instance_next_run_at(instance_id, next_run)
+            scheduler.sync_next_run_at(instance_id)
         except Exception as exc:  # noqa: BLE001
             logger.debug(
                 "scheduled_job_runner: 回写 next_run_at 失败 instance={} err={}",
@@ -711,9 +709,7 @@ async def _retry_job_runner(
     instance_id: int, parent_run_id: int, next_attempt: int
 ) -> None:
     """retry 一次性 job 回调。"""
-    from app.deps import get_scheduler_service  # noqa: PLC0415
-
-    scheduler = get_scheduler_service()
+    scheduler = get_app_scheduler()
     try:
         await execute_run(
             scheduler,
@@ -782,9 +778,7 @@ def _write_instance_next_run_at(
 
 def _resume_job_runner(instance_id: int) -> None:
     """paused_until 到期 — 清除 DB 字段 + resume scheduler job。"""
-    from app.deps import get_scheduler_service  # noqa: PLC0415
-
-    scheduler = get_scheduler_service()
+    scheduler = get_app_scheduler()
 
     with SessionLocal() as db:
         inst = db.get(Instance, instance_id)

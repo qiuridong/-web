@@ -579,3 +579,33 @@ def delete_script(db: Session, slug: str) -> None:
     db.delete(script)
     db.flush()
     logger.info("删除脚本登记 slug={}(磁盘文件保留)", slug)
+
+
+def sync_script_instances_next_run(
+    db: Session,
+    slug: str,
+    scheduler: Any | None = None,
+) -> None:
+    """在事务提交后，遍历指定脚本旗下的所有实例回写调度器 ``next_run_at``。"""
+    if scheduler is None or not hasattr(scheduler, "sync_next_run_at"):
+        return
+    script_id = db.scalars(select(Script.id).where(Script.slug == slug)).one_or_none()
+    if script_id is None:
+        return
+    for inst_id in db.scalars(
+        select(Instance.id).where(Instance.script_id == script_id)
+    ).all():
+        try:
+            scheduler.sync_next_run_at(inst_id)
+        except Exception as exc:
+            logger.debug("sync_script_instances_next_run 失败 instance={} err={}", inst_id, exc)
+
+
+def remove_script_files_if_present(scripts_dir: Path, slug: str) -> None:
+    """删除磁盘上的脚本目录（若已不存在则静默记录日志）。"""
+    from app.services import script_upload_service
+
+    try:
+        script_upload_service.delete_script_files(scripts_dir.resolve(), slug)
+    except ScriptNotFound:
+        logger.info("delete_files=true 但磁盘目录已不存在 slug={}", slug)

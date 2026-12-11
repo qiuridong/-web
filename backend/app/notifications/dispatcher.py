@@ -19,7 +19,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -39,7 +39,7 @@ _SCOPE_PRIORITY: dict[str, int] = {"global": 0, "script": 1, "instance": 2}
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _is_repeated_failure(db: Session, run: Any) -> bool:
@@ -158,7 +158,7 @@ def _is_throttled(rule: NotificationRule, now: datetime) -> bool:
     if last is None:
         return False
     if last.tzinfo is None:
-        last = last.replace(tzinfo=timezone.utc)
+        last = last.replace(tzinfo=UTC)
     return (now - last) < timedelta(seconds=int(rule.min_interval_sec))
 
 
@@ -196,7 +196,7 @@ async def dispatch_run_event(
     """
     if cipher is None:
         # 局部 import 避免循环
-        from app.core.crypto import get_cipher  # noqa: PLC0415
+        from app.core.crypto import get_cipher
 
         cipher = get_cipher()
     if pool is None:
@@ -260,7 +260,7 @@ async def dispatch_run_event(
             # 解密 apprise_url
             try:
                 apprise_url = cipher.decrypt(channel.apprise_url_blob)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.error(
                     "解密 channel.apprise_url 失败 channel_id={} err={}",
                     channel.id,
@@ -273,7 +273,7 @@ async def dispatch_run_event(
                 title, body = _templates_mod.render_notification(
                     rule.template, ctx
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.error(
                     "渲染通知模板失败 rule_id={} err={}", rule.id, exc
                 )
@@ -305,7 +305,7 @@ async def dispatch_run_event(
 
         return success_count
 
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.exception(
             "dispatch_run_event 整体异常 run_id={} event={} err={}",
             getattr(run, "id", None),
@@ -337,14 +337,14 @@ async def dispatch_node_event(
     from app.db.models.node import Node
     from app.db.models.node_alert import NodeAlert, NodeAlertDelivery
     from app.services.node_alert_service import TITLES, event_for
-    from app.services.node_metric_service import _aware
+    from app.services.node_telemetry import ensure_utc_aware
 
     now = now or _utcnow()
     with session_factory() as db:
         delivery = db.get(NodeAlertDelivery, delivery_id)
         if delivery is None or delivery.status not in {"pending", "failed"}:
             return 0
-        if _aware(delivery.next_attempt_at) > now:
+        if (ensure_utc_aware(delivery.next_attempt_at) or now) > now:
             return 0
         alert = db.get(NodeAlert, delivery.alert_id)
         node = db.get(Node, alert.node_id) if alert is not None else None
@@ -370,7 +370,7 @@ async def dispatch_node_event(
             NodeAlertDelivery.sent_at.is_not(None),
         ).order_by(NodeAlertDelivery.sent_at.desc()).limit(1))
         if previous is not None and rule.min_interval_sec:
-            next_allowed = _aware(previous) + timedelta(seconds=rule.min_interval_sec)
+            next_allowed = (ensure_utc_aware(previous) or now) + timedelta(seconds=rule.min_interval_sec)
             if next_allowed > now:
                 delivery.next_attempt_at = next_allowed
                 db.commit()
@@ -380,9 +380,12 @@ async def dispatch_node_event(
         ctx["alert"] = {
             "id": alert.id, "kind": alert.kind, "title": TITLES[alert.kind],
             "value": alert.value, "threshold": alert.threshold,
-            "started_at": _aware(alert.started_at).isoformat(),
-            "resolved_at": _aware(alert.resolved_at).isoformat() if alert.resolved_at else None,
-            "duration_sec": max(0.0, ((_aware(alert.resolved_at) or now) - _aware(alert.started_at)).total_seconds()),
+            "started_at": (ensure_utc_aware(alert.started_at) or now).isoformat(),
+            "resolved_at": (ensure_utc_aware(alert.resolved_at) or now).isoformat() if alert.resolved_at else None,
+            "duration_sec": max(
+                0.0,
+                ((ensure_utc_aware(alert.resolved_at) or now) - (ensure_utc_aware(alert.started_at) or now)).total_seconds(),
+            ),
         }
         # Copy only the values needed for IO; do not carry attached ORM objects.
         template, channel_id, channel_type, encrypted_url = rule.template, channel.id, channel.type, channel.apprise_url_blob
@@ -409,7 +412,7 @@ async def dispatch_node_event(
             error_code = "provider_failed"
     except TimeoutError:
         error_code = "provider_timeout"
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         error_code = "delivery_error"
         logger.warning("节点通知投递失败 delivery={} type={}", delivery_id, type(exc).__name__)
 
@@ -489,7 +492,7 @@ async def dispatch_relay_event(
     返回实际成功送达的渠道数。整体 try 兜住,失败只日志不抛。
     """
     try:
-        from app.db.models.node import Node  # noqa: PLC0415
+        from app.db.models.node import Node
 
         script = _load_script(db, getattr(primary, "script_id", None))
         standby_node_slug = "local"
@@ -507,7 +510,7 @@ async def dispatch_relay_event(
             standby_node_slug=standby_node_slug,
             event=event,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.exception("build_relay_context 失败 event={} err={}", event, exc)
         return 0
 
@@ -548,7 +551,7 @@ async def _dispatch_global_event(
     :param subject: 日志用的主体标识
     """
     if cipher is None:
-        from app.core.crypto import get_cipher  # noqa: PLC0415
+        from app.core.crypto import get_cipher
 
         cipher = get_cipher()
     if pool is None:
@@ -584,7 +587,7 @@ async def _dispatch_global_event(
                 continue
             try:
                 apprise_url = cipher.decrypt(channel.apprise_url_blob)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.error(
                     "解密 channel.apprise_url 失败 channel_id={} err={}",
                     channel.id,
@@ -593,13 +596,13 @@ async def _dispatch_global_event(
                 continue
             try:
                 title, body = renderer(rule.template, ctx)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.error(
                     "渲染 {} 通知模板失败 rule_id={} err={}", kind, rule.id, exc
                 )
                 continue
 
-            ok, latency_ms, err = await pool.send(
+            ok, _latency_ms, err = await pool.send(
                 channel_id=channel.id,
                 channel_type=channel.type,
                 apprise_url=apprise_url,
@@ -623,7 +626,7 @@ async def _dispatch_global_event(
             db.flush()
         return success_count
 
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.exception(
             "dispatch_{}_event 异常 subject={} event={} err={}",
             kind,
@@ -652,7 +655,7 @@ def _extract_script_id(db: Session, run: Any) -> int | None:
         return None
 
     # 局部 import 防循环
-    from app.db.models.script import Script  # noqa: PLC0415
+    from app.db.models.script import Script
 
     row = db.scalars(select(Script.id).where(Script.slug == slug)).one_or_none()
     return int(row) if row is not None else None
@@ -661,7 +664,7 @@ def _extract_script_id(db: Session, run: Any) -> int | None:
 def _load_script(db: Session, script_id: int | None) -> Any:
     if script_id is None:
         return None
-    from app.db.models.script import Script  # noqa: PLC0415
+    from app.db.models.script import Script
 
     return db.get(Script, script_id)
 
@@ -669,6 +672,6 @@ def _load_script(db: Session, script_id: int | None) -> Any:
 def _load_instance(db: Session, instance_id: int | None) -> Any:
     if instance_id is None:
         return None
-    from app.db.models.instance import Instance  # noqa: PLC0415
+    from app.db.models.instance import Instance
 
     return db.get(Instance, instance_id)

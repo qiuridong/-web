@@ -16,11 +16,11 @@ from app.db.models.node_alert import NodeAlert, NodeAlertDelivery
 from app.db.models.node_metric import NodeMetric
 from app.db.models.notification import NotificationChannel, NotificationRule
 from app.schemas.node_metric import NodeAlertResponse, NodeAlertSummary
-from app.services._node_telemetry import (
+from app.services.node_telemetry import (
     METRIC_STALE_AFTER_SEC,
-    _aware,
-    _percent,
+    clamp_percent,
     compute_monitor_state,
+    ensure_utc_aware,
     latest_metric_row,
 )
 
@@ -90,7 +90,7 @@ def _activate(alert: NodeAlert, now: datetime) -> None:
 
 
 def _offline(db: Session, node: Node, current: NodeAlert | None, now: datetime) -> None:
-    last_seen = _aware(node.last_seen_at)
+    last_seen = ensure_utc_aware(node.last_seen_at)
     if node.is_local or last_seen is None:
         if current is not None:
             _resolve(db, current, now)
@@ -98,7 +98,7 @@ def _offline(db: Session, node: Node, current: NodeAlert | None, now: datetime) 
     silent = max(0.0, (now - last_seen).total_seconds())
     # A successful heartbeat resets confirmation even if the scheduler did not
     # happen to evaluate the short recovered interval between two outages.
-    if current is not None and _aware(current.source_at) != last_seen:
+    if current is not None and ensure_utc_aware(current.source_at) != last_seen:
         _resolve(db, current, last_seen)
         current = None
     if silent <= OFFLINE_THRESHOLD_SEC:
@@ -108,7 +108,7 @@ def _offline(db: Session, node: Node, current: NodeAlert | None, now: datetime) 
     if current is None:
         _new(db, node.id, "offline", now, last_seen, silent, OFFLINE_THRESHOLD_SEC)
         return
-    if _aware(current.last_observed_at) < now:
+    if (ensure_utc_aware(current.last_observed_at) or now) < now:
         current.observations += 1
     current.last_observed_at = now
     current.value = silent
@@ -120,8 +120,8 @@ def _metric_value(row: NodeMetric, kind: str) -> float | None:
     if kind == "cpu":
         return row.cpu_percent
     if kind == "memory":
-        return _percent(row.mem_used, row.mem_total)
-    return _percent(row.disk_used, row.disk_total)
+        return clamp_percent(row.mem_used, row.mem_total)
+    return clamp_percent(row.disk_used, row.disk_total)
 
 
 def _continuous_since(rows: list[NodeMetric], kind: str, *, recovering: bool) -> datetime | None:
@@ -129,7 +129,7 @@ def _continuous_since(rows: list[NodeMetric], kind: str, *, recovering: bool) ->
     since = None
     following = None
     for row in reversed(rows):
-        sample_at = _aware(row.ts)
+        sample_at = ensure_utc_aware(row.ts)
         value = _metric_value(row, kind)
         matches = value is not None and (
             value <= RESOURCE_RECOVERY_THRESHOLD if recovering else value >= RESOURCE_THRESHOLD
@@ -162,7 +162,7 @@ def _sample_signal(
         current = _new(db, node.id, kind, now, sample_at, value, RESOURCE_THRESHOLD)
         current.started_at = high_since
     else:
-        previous_sample = _aware(current.source_at)
+        previous_sample = ensure_utc_aware(current.source_at)
         if previous_sample is not None and sample_at <= previous_sample:
             return
         current.source_at = sample_at
@@ -177,8 +177,8 @@ def _sample_signal(
             if (sample_at - high_since).total_seconds() >= RESOURCE_SUSTAIN_SEC:
                 _activate(current, now)
     elif low_since is not None:
-        current.recovery_since = max(low_since, _aware(current.activated_at) or low_since)
-        if (sample_at - _aware(current.recovery_since)).total_seconds() >= RESOURCE_RECOVERY_SEC:
+        current.recovery_since = max(low_since, ensure_utc_aware(current.activated_at) or low_since)
+        if (sample_at - (ensure_utc_aware(current.recovery_since) or sample_at)).total_seconds() >= RESOURCE_RECOVERY_SEC:
             _resolve(db, current, now)
     else:
         current.recovery_since = None
@@ -193,7 +193,7 @@ def _metrics_stale(
         if current is not None and current.status == "pending":
             db.delete(current)
         return
-    source = state["last_sample_at"] or _aware(node.created_at) or now
+    source = state["last_sample_at"] or ensure_utc_aware(node.created_at) or now
     age = (now - source).total_seconds()
     if age <= METRIC_STALE_AFTER_SEC and state["last_sample_at"] is not None:
         if current is not None:
@@ -202,13 +202,13 @@ def _metrics_stale(
     if current is None:
         _new(db, node.id, "metrics_stale", now, source, age, METRIC_STALE_AFTER_SEC)
         return
-    if _aware(current.source_at) != source:
+    if ensure_utc_aware(current.source_at) != source:
         _resolve(db, current, now)
         _new(db, node.id, "metrics_stale", now, source, age, METRIC_STALE_AFTER_SEC)
         return
     current.value = age
     current.last_observed_at = now
-    if current.status == "pending" and (now - _aware(current.started_at)).total_seconds() >= 180:
+    if current.status == "pending" and (now - (ensure_utc_aware(current.started_at) or now)).total_seconds() >= 180:
         _activate(current, now)
 
 
@@ -234,8 +234,8 @@ def evaluate_nodes(db: Session, *, now: datetime | None = None) -> None:
         ).order_by(NodeMetric.ts, NodeMetric.id)))
         values = {
             "cpu": latest.cpu_percent if latest is not None else None,
-            "memory": _percent(latest.mem_used, latest.mem_total) if latest is not None else None,
-            "disk": _percent(latest.disk_used, latest.disk_total) if latest is not None else None,
+            "memory": clamp_percent(latest.mem_used, latest.mem_total) if latest is not None else None,
+            "disk": clamp_percent(latest.disk_used, latest.disk_total) if latest is not None else None,
         }
         for kind, value in values.items():
             fresh = (
@@ -274,7 +274,7 @@ def ensure_deliveries(db: Session, *, now: datetime | None = None) -> None:
             continue
         # New rules can cover an ongoing incident, not replay yesterday's recovery.
         # Recovery intents already materialized below may retry for 24 hours.
-        if alert.status == "resolved" and (_aware(alert.resolved_at) or now) < now - timedelta(minutes=2):
+        if alert.status == "resolved" and (ensure_utc_aware(alert.resolved_at) or now) < now - timedelta(minutes=2):
             continue
         event = event_for(alert)
         for rule in rules:
@@ -296,7 +296,7 @@ def ensure_deliveries(db: Session, *, now: datetime | None = None) -> None:
     for delivery in db.scalars(select(NodeAlertDelivery).where(NodeAlertDelivery.status.in_(("pending", "failed")))):
         alert = db.get(NodeAlert, delivery.alert_id)
         if alert is None or delivery.event != event_for(alert) or (
-            alert.resolved_at is not None and _aware(alert.resolved_at) < cutoff
+            alert.resolved_at is not None and (ensure_utc_aware(alert.resolved_at) or now) < cutoff
         ):
             delivery.status = "cancelled"
 
@@ -314,8 +314,8 @@ def delivery_status(deliveries: list[NodeAlertDelivery]) -> str:
 
 
 def summary(alert: NodeAlert, deliveries: list[NodeAlertDelivery], now: datetime) -> NodeAlertSummary:
-    start = _aware(alert.started_at) or now
-    end = _aware(alert.resolved_at)
+    start = ensure_utc_aware(alert.started_at) or now
+    end = ensure_utc_aware(alert.resolved_at)
     return NodeAlertSummary(
         id=alert.id, node_id=alert.node_id, kind=alert.kind,
         title=TITLES[alert.kind], severity=alert.severity, status=alert.status,

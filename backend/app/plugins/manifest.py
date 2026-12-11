@@ -407,3 +407,17 @@ def parse_manifest(path: Path) -> Manifest:
 def compute_hash(text: str) -> str:
     """计算 manifest 文本的 SHA256 hex,用于 ``scripts.manifest_hash`` 增量同步。"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def extract_runtime_env_passthrough(
+    manifest_path: str | Path, *, slug: str = ""
+) -> list[str]:
+    """解析脚本 ``manifest.yaml`` 中声明的 ``runtime.env_passthrough`` 白名单列表。"""
+    try:
+        manifest = parse_manifest(Path(manifest_path))
+        return list(manifest.runtime.env_passthrough or [])
+    except Exception as exc:
+        from loguru import logger
+
+        logger.warning("解析 manifest runtime.env_passthrough 失败 slug={}: {}", slug, exc)
+        return []

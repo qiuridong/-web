@@ -42,6 +42,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(executor, "get_settings", lambda: get_settings().model_copy(update={"app_data_dir": tmp_path}))
     notify = AsyncMock()
     monkeypatch.setattr(executor, "_dispatch_notification", notify)
+    monkeypatch.setattr(agent_api, "safe_dispatch_run_notification", notify)
     reset_limiter()
     reset_log_broker()
     script_dir = tmp_path / "fixture"

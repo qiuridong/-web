@@ -47,8 +47,17 @@ from app.db.models.run import Run
 from app.db.models.script import Script
 from app.db.session import SessionLocal
 from app.plugins.fields import validate_config
-from app.plugins.manifest import ManifestField
+from app.notifications.events import (
+    safe_dispatch_relay_notification,
+    safe_dispatch_run_notification,
+)
+from app.plugins.manifest import ManifestField, extract_runtime_env_passthrough
 from app.runner.log_broker import get_log_broker
+from app.runner.process import (
+    diagnose_abnormal_exit as _diagnose_abnormal_exit,
+    safe_dump_result_json as _safe_dump_json,
+    truncate_output_bytes as _truncate,
+)
 from app.runner.stdio_protocol import (
     RunContextPayload,
     pack_input,
@@ -142,19 +151,6 @@ async def terminate_active_process(run_id: int) -> bool:
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
-
-def _truncate(buf: bytes, limit: int) -> tuple[str, bool]:
-    """字节 buffer 解码为 utf-8 字符串,超 limit 尾部截断。
-
-    返回 ``(text, was_truncated)``。
-    """
-    if len(buf) <= limit:
-        return buf.decode("utf-8", errors="replace"), False
-    # 截尾部 limit 字节,前面加省略提示
-    tail = buf[-limit:]
-    # 加个 prefix 提示
-    head = b"[...truncated...]\n"
-    return (head + tail).decode("utf-8", errors="replace"), True
 
 
 def _build_env(
@@ -340,60 +336,6 @@ def _load_fields(script: Script) -> list[ManifestField]:
     return [ManifestField.model_validate(item) for item in raw]
 
 
-
-def _diagnose_abnormal_exit(
-    exit_code: int, stderr_text: str
-) -> tuple[str, dict[str, Any]]:
-    """当子进程异常退出且未输出 ``__RUN_RESULT__`` 协议帧时，生成结构化诊断与修复建议。"""
-    lines = [ln.strip() for ln in (stderr_text or "").splitlines() if ln.strip()]
-    tail_line = lines[-1][:220] if lines else ""
-    stderr_tail = "\n".join(lines[-8:])[-1000:] if lines else ""
-
-    def _find_exc_line(prefixes: tuple[str, ...]) -> str:
-        for ln in reversed(lines):
-            if any(ln.startswith(p) or f"{p}:" in ln for p in prefixes):
-                return ln[:240]
-        return tail_line
-
-    if exit_code in (-9, 137):
-        stage = "runtime_exception"
-        error_class = "OutOfMemoryOrKilled"
-        suggestion = (
-            "子进程被 SIGKILL(-9/137) 强制终止，通常是内存耗尽触发系统 OOM Killer"
-            "（例如无头浏览器或大数据解析峰值内存超限），请检查可用内存、配置 Swap 或优化脚本内存占用"
-        )
-        detail = f" (stderr: {tail_line})" if tail_line else ""
-        message = f"子进程异常退出 exit_code={exit_code}（疑似 OOM 内存不足被强杀）{detail} —— {suggestion}"
-    elif "ModuleNotFoundError" in stderr_text or "ImportError" in stderr_text:
-        is_mnf = "ModuleNotFoundError" in stderr_text
-        stage = "dependency_install"
-        error_class = "ModuleNotFoundError" if is_mnf else "ImportError"
-        matched = _find_exc_line(("ModuleNotFoundError", "ImportError"))
-        suggestion = "运行环境缺少所需 Python 依赖包，请在脚本 requirements.txt 中声明并在运行节点安装该依赖"
-        message = f"子进程异常退出 exit_code={exit_code}: {matched} —— {suggestion}"
-    elif "IndentationError" in stderr_text or "SyntaxError" in stderr_text:
-        is_indent = "IndentationError" in stderr_text
-        stage = "script_load"
-        error_class = "IndentationError" if is_indent else "SyntaxError"
-        matched = _find_exc_line(("IndentationError", "SyntaxError"))
-        suggestion = "脚本存在 Python 语法或缩进错误，请结合 stderr 报错行号检查括号、冒号与缩进对齐"
-        message = f"子进程异常退出 exit_code={exit_code}: {matched} —— {suggestion}"
-    else:
-        stage = "runtime_exception"
-        error_class = "SubprocessCrash"
-        suggestion = "子进程未输出协议结果即崩溃退出，请结合 stderr 日志排查解释器环境或底层崩溃原因"
-        suffix = f": {tail_line}" if tail_line else ",未拿到 RunResult"
-        message = f"子进程异常退出 exit_code={exit_code}{suffix} —— {suggestion}"
-
-    data: dict[str, Any] = {
-        "stage": stage,
-        "error_class": error_class,
-        "exit_code": exit_code,
-        "suggestion": suggestion,
-    }
-    if stderr_tail:
-        data["traceback_tail"] = stderr_tail
-    return message[:512], data
 
 # ============================================================
 # 子流程执行 — 与 DB 解耦,纯执行
@@ -1140,56 +1082,8 @@ async def execute_run(
 
 
 async def _dispatch_notification(run_id: int, event: str) -> None:
-    """安全调 dispatcher.dispatch_run_event — 任何异常都吃掉,不影响 executor。
-
-    单独抽出来:
-    - 自己拿 DB session,避免污染外层 session
-    - 用模块级单例 cipher + apprise pool
-    - 整体 try/except,失败只写日志(dispatcher 内部也有兜底,这里是双保险)
-    """
-    try:
-        from app.core.crypto import get_cipher
-        from app.notifications.apprise_client import get_pool
-        from app.notifications.dispatcher import (
-            dispatch_run_event,
-        )
-    except ImportError as exc:
-        logger.debug("通知模块未就绪,跳过 dispatch: {}", exc)
-        return
-
-    try:
-        with SessionLocal() as db:
-            run = db.get(Run, run_id)
-            if run is None:
-                logger.debug(
-                    "dispatch_notification: run {} 不存在,跳过", run_id
-                )
-                return
-            sent = await dispatch_run_event(
-                db,
-                run,
-                event,
-                cipher=get_cipher(),
-                pool=get_pool(),
-            )
-            # dispatcher 自身只在成功 send 后 flush rule.last_fired_at;
-            # 这里 commit 把变更落库
-            db.commit()
-            logger.debug(
-                "dispatch_run_event run_id={} event={} sent={}",
-                run_id,
-                event,
-                sent,
-            )
-    except Exception as exc:
-        # dispatcher 内部已 try 兜底,这里再兜一次 — 任何 import / DB 问题都不会
-        # 影响 executor 的主流程
-        logger.warning(
-            "dispatch_run_event 失败(已忽略,不影响 run) run_id={} event={} err={}",
-            run_id,
-            event,
-            exc,
-        )
+    """安全派发运行终态通知，复用 notifications.events 门面并绑定当前模块 SessionLocal。"""
+    await safe_dispatch_run_notification(run_id, event, session_factory=SessionLocal)
 
 
 # ============================================================
@@ -1281,26 +1175,6 @@ def _hostname() -> str | None:
         return None
 
 
-def _safe_dump_json(data: Any) -> str:
-    """安全序列化 result_data；超长或不可序列化时包装为合法 JSON 对象，防止破坏 JSON 语法。"""
-    import json as _json
-
-    try:
-        text = _json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    except (TypeError, ValueError):
-        return _json.dumps(
-            {"_unserializable": str(data)[:RESULT_DATA_MAX]},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-    if len(text) > RESULT_DATA_MAX:
-        return _json.dumps(
-            {"_truncated": True, "_preview": text[:RESULT_DATA_MAX]},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-    return text
-
 def _sync_instance_after_run(
     db: Session,
     instance: Instance,
@@ -1340,21 +1214,8 @@ def _finalize_skipped_run(
 
 
 def _extract_env_passthrough(script: Script) -> list[str]:
-    """从 manifest 文件 re-parse runtime.env_passthrough。
-
-    fields_schema_json 里没存 runtime,所以这里直接重 parse 一次。
-    成本很小,且 manifest 通常没几行。
-    """
-    try:
-        from app.plugins.manifest import parse_manifest
-
-        manifest = parse_manifest(Path(script.manifest_path))
-        return list(manifest.runtime.env_passthrough or [])
-    except Exception as exc:
-        logger.warning(
-            "re-parse manifest 失败 slug={}: {}", script.slug, exc
-        )
-        return []
+    """从脚本 manifest 解析 runtime.env_passthrough 白名单。"""
+    return extract_runtime_env_passthrough(script.manifest_path, slug=script.slug)
 
 
 # ============================================================
@@ -1690,45 +1551,10 @@ def _register_with_scheduler(
 async def _dispatch_relay_notification(
     *, primary_id: int, standby_id: int, node_slug: str
 ) -> None:
-    """接力激活通知 — 安全调 dispatcher,任何异常都吃掉。
-
-    接力是静默发生的,必须让用户知道"主节点掉了、现在是备用在跑"。
-    """
-    try:
-        from app.core.crypto import get_cipher
-        from app.notifications.apprise_client import get_pool
-        from app.notifications.dispatcher import (
-            dispatch_relay_event,
-        )
-    except ImportError as exc:
-        logger.debug("通知模块未就绪,跳过 relay dispatch: {}", exc)
-        return
-
-    try:
-        with SessionLocal() as db:
-            primary = db.get(Instance, primary_id)
-            standby = db.get(Instance, standby_id)
-            if primary is None or standby is None:
-                return
-            sent = await dispatch_relay_event(
-                db,
-                primary=primary,
-                standby=standby,
-                node_slug=node_slug,
-                cipher=get_cipher(),
-                pool=get_pool(),
-            )
-            db.commit()
-            logger.debug(
-                "dispatch_relay_event primary={} standby={} sent={}",
-                primary_id,
-                standby_id,
-                sent,
-            )
-    except Exception as exc:
-        logger.warning(
-            "dispatch_relay_event 失败(已忽略) primary={} standby={} err={}",
-            primary_id,
-            standby_id,
-            exc,
-        )
+    """安全派发实例接力激活通知，复用 notifications.events 门面并绑定当前模块 SessionLocal。"""
+    await safe_dispatch_relay_notification(
+        primary_id=primary_id,
+        standby_id=standby_id,
+        node_slug=node_slug,
+        session_factory=SessionLocal,
+    )

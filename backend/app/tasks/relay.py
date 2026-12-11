@@ -71,16 +71,16 @@ async def relay_job() -> None:
         scheduler = _get_scheduler()
         await _evaluate_activations(scheduler)
         _evaluate_reclaims(scheduler)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("relay_job 失败: {}", exc)
 
 
-def _get_scheduler() -> "SchedulerService | None":
+def _get_scheduler() -> SchedulerService | None:
     try:
-        from app.deps import get_scheduler_service  # noqa: PLC0415
+        from app.scheduler.registry import get_app_scheduler
 
-        return get_scheduler_service()
-    except Exception as exc:  # noqa: BLE001
+        return get_app_scheduler()
+    except Exception as exc:
         logger.debug("relay: 取 scheduler 单例失败: {}", exc)
         return None
 
@@ -88,7 +88,7 @@ def _get_scheduler() -> "SchedulerService | None":
 # ============================================================
 # 激活
 # ============================================================
-async def _evaluate_activations(scheduler: "SchedulerService | None") -> None:
+async def _evaluate_activations(scheduler: SchedulerService | None) -> None:
     """主节点不可用 → 激活备用实例代班。"""
     activated: list[tuple[int, int, str]] = []  # (primary_id, standby_id, node_slug)
 
@@ -130,7 +130,7 @@ async def _evaluate_activations(scheduler: "SchedulerService | None") -> None:
 # ============================================================
 # 回收
 # ============================================================
-def _evaluate_reclaims(scheduler: "SchedulerService | None") -> None:
+def _evaluate_reclaims(scheduler: SchedulerService | None) -> None:
     """主节点恢复(或接力配置已撤销)→ 回收代班态。"""
     reclaimed: list[int] = []
 
@@ -186,7 +186,7 @@ def _evaluate_reclaims(scheduler: "SchedulerService | None") -> None:
 # 辅助
 # ============================================================
 def _sync_scheduler(
-    scheduler: "SchedulerService | None", instance_id: int
+    scheduler: SchedulerService | None, instance_id: int
 ) -> None:
     """代班状态变化后同步 scheduler(挂上 / 摘除备用实例的 cron job)。"""
     if scheduler is None:
@@ -196,21 +196,19 @@ def _sync_scheduler(
             inst = db.get(Instance, instance_id)
             if inst is not None:
                 scheduler.register(inst)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning(
             "relay: scheduler.register 失败 instance={} err={}", instance_id, exc
         )
 
 
 async def _notify(*, primary_id: int, standby_id: int, node_slug: str) -> None:
-    """复用 executor 的接力通知入口(内部已做全异常兜底)。"""
+    """通过通知门面安全派发实例接力通知(内部已做独立会话与全异常兜底)。"""
     try:
-        from app.scheduler.executor import (  # noqa: PLC0415
-            _dispatch_relay_notification,
-        )
+        from app.notifications.events import safe_dispatch_relay_notification
 
-        await _dispatch_relay_notification(
+        await safe_dispatch_relay_notification(
             primary_id=primary_id, standby_id=standby_id, node_slug=node_slug
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.debug("relay: 通知失败(已忽略): {}", exc)

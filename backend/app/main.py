@@ -35,6 +35,7 @@ from app.middleware.error_handler import register_exception_handlers
 from app.middleware.request_log import RequestLogMiddleware
 from app.runner.log_broker import get_log_broker
 from app.scheduler.engine import SchedulerService
+from app.scheduler.registry import get_app_scheduler, set_app_scheduler
 from app.schemas.common import ErrorEnvelope
 
 _APP_VERSION = "0.1.0"
@@ -43,20 +44,11 @@ _APP_VERSION = "0.1.0"
 # 模块级 scheduler 引用 — 给 APScheduler job 回调 / 测试用
 # (FastAPI Depends 系统在 cron job 回调里拿不到 request)
 # ============================================================
-_app_scheduler: SchedulerService | None = None
-
-
-def get_app_scheduler() -> SchedulerService:
-    """供 ``app.deps.get_scheduler_service`` 用 —— 模块级单例。"""
-    if _app_scheduler is None:
-        raise RuntimeError("Scheduler 尚未初始化")
-    return _app_scheduler
-
+__all__ = ["app", "create_app", "get_app_scheduler"]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """应用生命周期钩子 — 启动时初始化,关闭时清理。"""
-    global _app_scheduler
     settings = get_settings()
 
     # ===== startup =====
@@ -131,25 +123,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.exception("SchedulerService 启动失败: {}", exc)
         await scheduler.shutdown(wait=False)
         raise
-    _app_scheduler = scheduler
+    set_app_scheduler(scheduler)
     app.state.scheduler = scheduler
 
     yield  # ===== app running =====
 
     # ===== shutdown =====
     logger.info("签到管家后端开始关闭流程")
-    if _app_scheduler is not None:
-        try:
-            await _app_scheduler.shutdown(wait=True)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("scheduler shutdown 异常: {}", exc)
+    try:
+        await scheduler.shutdown(wait=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("scheduler shutdown 异常: {}", exc)
     # 关闭所有 SSE channel
     try:
         get_log_broker().shutdown()
     except Exception as exc:  # noqa: BLE001
         logger.warning("log_broker shutdown 异常: {}", exc)
     dispose_engine()
-    _app_scheduler = None
+    set_app_scheduler(None)
     app.state.scheduler = None
     logger.info("签到管家后端已关闭")
 

@@ -1,7 +1,10 @@
-"""节点监控基础遥测与新鲜度计算原语。
+"""节点监控基础遥测与新鲜度计算公开原语。
 
-本模块仅依赖 ORM 模型与 Schema，供 ``node_metric_service`` 与 ``node_alert_service``
-单向共享，彻底消除两个服务模块之间的循环依赖。
+职责边界
+--------
+本模块仅依赖 ORM 模型、Schema 与主机采集信息，供 ``node_metric_service``、
+``node_alert_service`` 及 ``notifications.dispatcher`` 单向共享公开函数，
+消除服务间循环依赖与跨模块导入私有下划线符号的耦合。
 """
 from __future__ import annotations
 
@@ -21,22 +24,22 @@ from app.schemas.node_metric import NodeMetricCapabilities
 METRIC_STALE_AFTER_SEC = 120
 
 
-def _aware(dt: datetime | None) -> datetime | None:
+def ensure_utc_aware(dt: datetime | None) -> datetime | None:
     """SQLite 取回的 DateTime 可能丢失 tzinfo，统一补齐为 UTC 再做时间差计算。"""
     if dt is None:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
-def _percent(used: int | None, total: int | None) -> float | None:
+def clamp_percent(used: int | None, total: int | None) -> float | None:
     """计算百分比并裁剪到 [0, 100]，保留两位小数。"""
     if used is None or total is None or total <= 0:
         return None
     return round(max(0.0, min(100.0, used / total * 100.0)), 2)
 
 
-def _node_metadata(node: Node) -> dict[str, Any]:
-    """安全反序列化节点 metadata_json，异常或非字典类型一律返回空字典。"""
+def parse_node_metadata(node: Node) -> dict[str, Any]:
+    """安全反序列化节点 ``metadata_json``，异常或非字典类型一律返回空字典。"""
     if not node.metadata_json:
         return {}
     try:
@@ -60,7 +63,7 @@ def compute_monitor_state(
     node: Node, latest: NodeMetric | None, *, now: datetime
 ) -> dict[str, Any]:
     """计算节点的连接状态、采集能力与样本新鲜度三个正交维度。"""
-    meta = _node_metadata(node)
+    meta = parse_node_metadata(node)
     info = meta.get("monitoring")
     info = info if isinstance(info, dict) else {}
     if node.is_local:
@@ -88,16 +91,16 @@ def compute_monitor_state(
     elif node.last_seen_at is None:
         connection = "pending"
     else:
-        seen = _aware(node.last_seen_at)
+        seen = ensure_utc_aware(node.last_seen_at)
         connection = (
             "online"
             if seen is not None and (now - seen).total_seconds() < 150
             else "offline"
         )
-    sample_at = _aware(latest.ts) if latest is not None else None
+    sample_at = ensure_utc_aware(latest.ts) if latest is not None else None
     if sample_at is None and isinstance(meta.get("_metrics_sample_at"), str):
         with contextlib.suppress(ValueError):
-            sample_at = _aware(datetime.fromisoformat(meta["_metrics_sample_at"]))
+            sample_at = ensure_utc_aware(datetime.fromisoformat(meta["_metrics_sample_at"]))
     age = max(0.0, (now - sample_at).total_seconds()) if sample_at is not None else None
     error = meta.get("_metrics_error")
     collector_error = info.get("collection_error")

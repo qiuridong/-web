@@ -1,10 +1,25 @@
-import type { InstanceListItem } from '@/api/hooks/instances';
-import type { Status } from '@/components/common/StatusBadge';
 import { formatDate, minutesUntil, parseApiDate } from '@/lib/format';
 
-type SchedulingFields = Pick<InstanceListItem, 'enabled' | 'relay_active' | 'paused_until' | 'next_run_at'>;
+export type InstanceBadgeStatus =
+  | 'success'
+  | 'failure'
+  | 'error'
+  | 'timeout'
+  | 'cancelled'
+  | 'running'
+  | 'pending'
+  | 'disabled'
+  | 'never_run'
+  | 'unknown';
 
-export function instanceStatusToBadge(status?: string | null): Status {
+export interface InstanceSchedulingState {
+  enabled: boolean;
+  relay_active?: boolean;
+  paused_until?: string | null;
+  next_run_at?: string | null;
+}
+
+export function instanceStatusToBadge(status?: string | null): InstanceBadgeStatus {
   if (!status) return 'never_run';
   switch (status) {
     case 'success':
@@ -20,12 +35,12 @@ export function instanceStatusToBadge(status?: string | null): Status {
   }
 }
 
-export function isInstancePaused(instance: SchedulingFields, now: number): boolean {
+export function isInstancePaused(instance: InstanceSchedulingState, now: number): boolean {
   return !!instance.paused_until && parseApiDate(instance.paused_until).getTime() > now;
 }
 
 /** User intent, relay duty and pause state take precedence over a cached next_run_at. */
-export function instanceSchedule(instance: SchedulingFields, now: number): { text: string; title?: string } {
+export function instanceSchedule(instance: InstanceSchedulingState, now: number): { text: string; title?: string } {
   if (!instance.enabled && !instance.relay_active) {
     return { text: '已禁用，不参与定时调度' };
   }

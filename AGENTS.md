@@ -36,6 +36,10 @@
   2. 每次线上变更或部署完成后，必须立即将代码回流提交并同步更新到 `main`（及 `origin/main`），严禁只在服务器热改不入 Git，也严禁长期停留在偏离 `main` 的分支单线演进；
   3. 已合并、已被取代或废弃的滞后分支与历史临时快照文件应及时删除，保持仓库分支干净唯一。
 - **单进程调度强约束**：APScheduler 运行在应用进程内，Uvicorn 必须保持 `--workers 1`。
+- **模块分层与单向解耦约束**：
+  1. **后端单向依赖**：`api`（仅做 HTTP 参数解析与 Schema 转换）→ `services` / `scheduler` → `runner` / `notifications` / `plugins` → `db` / `schemas` / `core`；禁止 `api` 层绕过 `services` 直接编写 ORM 查询或操纵下层私有成员（如 `_cache`），禁止下层（`scheduler`、`tasks`、`runner`）反向导入 `api`、`deps` 或 `main`；跨模块协作一律通过公开无下划线接口，不得跨模块导入 `_private` 符号。
+  2. **前端单向依赖**：`pages` → `features` → `components/{layout,common,ui}` → `api` / `stores` / `hooks` → `lib` / `types`；底层 `lib/` 与 `types/` 严禁反向引用 `api/`、`components/`、`features/` 或 `pages/`。
+  3. **脚本插件物理隔离**：每个 `scripts/<slug>/` 必须完全独立自包含（可单独打包 `.zip` 上传脚本货架或分发至远程节点独立 venv 运行），严禁在多个签到脚本之间抽取宿主机公共包或跨脚本目录相对引用；`sandbox_runner.py` 与 `app.*` 物理隔离，仅通过 stdin/stdout JSON 协议通信。
 - **沙箱隔离与自包含脚本**：子进程统一由 `sandbox_runner.py` 在独立进程组启动，剔除 `backend/` 路径禁止脚本 `import app.*`；每个 `scripts/<slug>/` 必须零外部相对依赖，修改后同步 `脚本货架/backend/seed/scripts/<slug>/`。
 - **脚本包体积统一口径**：主面板、远程 Agent、前端与脚本货架统一限制整包 `5 MiB`、单文件 `2 MiB`、最多 `500` 条目。
 - **结构化报错与双通道日志定时清理**：失败 `RunResult` 需在 `data` 携带 `stage`、`error_class`、`suggestion`（及异常时的 `file_location`）；所有失败/超时/异常必须记录到独立 `error.log`；默认开启 `runs_autoclean_enabled=True` 定时清理超期 `runs`、轮转日志归档、`.backups/`、`_dry_run_data/` 及过期失败截图。

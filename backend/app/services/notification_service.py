@@ -24,6 +24,7 @@
 """
 from __future__ import annotations
 
+from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -95,7 +96,7 @@ def create_channel(
     db: Session,
     *,
     name: str,
-    type: str,  # noqa: A002 — 与 schema 字段同名
+    type: str,
     apprise_url: str,
     description: str | None,
     enabled: bool,
@@ -142,11 +143,7 @@ def update_channel(
 
     db.flush()
 
-    # 渠道变更 → 同步清掉 apprise 池缓存(下次 send 会用新 URL 重建)
-    # 直接操作内部 dict(GIL 保护);避免依赖 event loop 状态
-    pool = _apprise_mod.get_pool()
-    pool._cache.pop(channel_id, None)  # noqa: SLF001 — 已知内部缓存结构
-
+    _apprise_mod.evict_channel_sync(channel_id)
     logger.info("更新通知渠道 channel_id={} name={!r}", ch.id, ch.name)
     return ch
 
@@ -156,6 +153,7 @@ def delete_channel(db: Session, channel_id: int) -> None:
     ch = get_channel(db, channel_id)
     db.delete(ch)
     db.flush()
+    _apprise_mod.evict_channel_sync(channel_id)
     logger.info("删除通知渠道 channel_id={}", channel_id)
 
 
@@ -166,7 +164,7 @@ async def test_channel(
     title: str | None,
     body: str | None,
     cipher: FernetCipher,
-    pool: _apprise_mod.AppriseClientPool,
+    pool: _apprise_mod.AppriseClientPool | None = None,
 ) -> tuple[bool, float, str | None]:
     """立即发送测试消息,返回 ``(ok, latency_ms, error)``。
 
@@ -179,10 +177,10 @@ async def test_channel(
 
     try:
         apprise_url = cipher.decrypt(ch.apprise_url_blob)
-    except Exception as exc:  # noqa: BLE001
-        from datetime import datetime, timezone  # noqa: PLC0415
+    except Exception as exc:
+        from datetime import datetime
 
-        ch.last_test_at = datetime.now(timezone.utc)
+        ch.last_test_at = datetime.now(UTC)
         ch.last_test_ok = False
         db.flush()
         return False, 0.0, f"解密 apprise_url 失败: {exc}"
@@ -196,7 +194,8 @@ async def test_channel(
         "如果你看到这条消息,说明通知通道工作正常。"
     )
 
-    ok, latency_ms, err = await pool.send(
+    active_pool = pool if pool is not None else _apprise_mod.get_pool()
+    ok, latency_ms, err = await active_pool.send(
         channel_id=ch.id,
         channel_type=ch.type,
         apprise_url=apprise_url,
@@ -205,9 +204,9 @@ async def test_channel(
         body_format="markdown",
     )
 
-    from datetime import datetime, timezone  # noqa: PLC0415
+    from datetime import datetime
 
-    ch.last_test_at = datetime.now(timezone.utc)
+    ch.last_test_at = datetime.now(UTC)
     ch.last_test_ok = bool(ok)
     db.flush()
     return ok, latency_ms, err
@@ -444,7 +443,7 @@ def preview_rule(db: Session, rule_id: int) -> tuple[str, str]:
         renderer = _templates_mod.render_notification
     try:
         title, body = renderer(rule.template, ctx)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise ValidationError(
             f"模板渲染失败: {exc}",
             details={"rule_id": rule_id, "error": str(exc)},
@@ -479,8 +478,8 @@ def to_list_item_dict(ch: NotificationChannel) -> dict[str, Any]:
 def _try_decrypt_for_mask(blob: str) -> str:
     """解密 blob 仅为提取 scheme 做脱敏;失败返回 ``""``。"""
     try:
-        from app.core.crypto import get_cipher  # noqa: PLC0415
+        from app.core.crypto import get_cipher
 
         return get_cipher().decrypt(blob)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ""
